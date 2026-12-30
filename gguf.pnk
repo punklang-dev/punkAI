@@ -29,6 +29,9 @@
 //   [168] = layers_tbl  (per layer: 12 slots * 16B = 192B/layer):
 //           0=attn_norm, 1=wq, 2=bq, 3=wk, 4=bk, 5=wv, 6=bv,
 //           7=wo, 8=ffn_norm, 9=w1(gate), 10=w2(down), 11=w3(up)
+//   [176] = l3_start_hdr (<|start_header_id|>, -1 if not Llama-3)
+//   [184] = l3_end_hdr   (<|end_header_id|>)
+//   [192] = l3_eot       (<|eot_id|>)
 // ============================================================================
 
 fn gguf_fnv(ptr: i64, len: i64) -> i64 {
@@ -98,6 +101,9 @@ fn gguf_load(path: &VecI64, m: i64, max_ctx: i64) -> i64 {
     ptr_w64(m, 96, 151643)
     ptr_w64(m, 104, 151644)
     ptr_w64(m, 112, 151645)
+    ptr_w64(m, 176, -1)
+    ptr_w64(m, 184, -1)
+    ptr_w64(m, 192, -1)
 
     let mut align = 32
     let mut pos = 24
@@ -165,8 +171,11 @@ fn gguf_load(path: &VecI64, m: i64, max_ctx: i64) -> i64 {
                 ptr_w64(tptrs, ti * 8, sp)
                 ptr_w64(tlens, ti * 8, sl)
                 let th = gguf_fnv(sp, sl)
-                if th == 1561248782 { ptr_w64(m, 104, ti) } // <|im_start|>
-                else if th == 378558539 { ptr_w64(m, 112, ti) } // <|im_end|>
+                if th == 1561248782 { ptr_w64(m, 104, ti) }      // <|im_start|>
+                else if th == 378558539 { ptr_w64(m, 112, ti) }  // <|im_end|>
+                else if th == 1550094441 { ptr_w64(m, 176, ti) } // <|start_header_id|>
+                else if th == 3838860896 { ptr_w64(m, 184, ti) } // <|end_header_id|>
+                else if th == 3465736747 { ptr_w64(m, 192, ti) } // <|eot_id|>
                 pos += 8 + sl
             }
         } else if kh == 3375919402 && vt == 9 { // tokenizer.ggml.merges

@@ -28,6 +28,8 @@ fn dequant_row(dst_f32: i64, src_ptr: i64, ttype: i64, n: i64) -> void {
         ml_dequant_q4_0(dst_f32, src_ptr, n)
     } else if ttype == 8 {
         ml_dequant_q8_0(dst_f32, src_ptr, n)
+    } else if ttype == 12 {
+        ml_dequant_q4_k(dst_f32, src_ptr, n)
     } else if ttype == 14 {
         ml_dequant_q6_k(dst_f32, src_ptr, n)
     }
@@ -38,18 +40,19 @@ fn row_bytes_for_type(ttype: i64, n: i64) -> i64 {
     if ttype == 1 { return n * 2 }
     if ttype == 2 { return (n / 32) * 18 }
     if ttype == 8 { return (n / 32) * 34 }
+    if ttype == 12 { return (n / 256) * 144 }
     if ttype == 14 { return (n / 256) * 210 }
     return n * 4
 }
 
 // Dispatch multi-core AVX2 matmul through SYS_clone thread pool!
-// Automatically selects pre-quantized x_act for Q4_0/Q8_0 or x_f32 for F32/F16/Q6_K!
+// Automatically selects pre-quantized x_act for Q4_0/Q8_0/Q4_K/Q6_K or x_f32 for F32/F16!
 fn pool_matmul_t(pool: i64, out_f32: i64, x_f32: i64, x_act: i64, w_tbl_entry: i64, n_and_d: i64) -> void {
     let w_ptr = ptr_r64(w_tbl_entry, 0)
     let ttype = ptr_r64(w_tbl_entry, 8)
     let n = n_and_d & 4294967295
     let d = n_and_d >> 32
-    let x_use = if ttype == 2 || ttype == 8 { x_act } else { x_f32 }
+    let x_use = if ttype == 2 || ttype == 8 || ttype == 12 || ttype == 14 { x_act } else { x_f32 }
     ptr_w64(pool, 24, ttype)
     ptr_w64(pool, 32, out_f32)
     ptr_w64(pool, 40, x_use)
@@ -330,8 +333,27 @@ fn sample_topk(logits: i64, vocab_size: i64, temp_x100: i64, rng: i64, top_ids: 
         ptr_wf32(top_vals, k, f64_mul(ptr_rf32(top_vals, k), inv_t))
     }
     softmax_f32(top_vals, K)
-    let coin = rng_f64(rng)
-    let mut cdf = f64_from_i64(0)
+
+    // Min-P (0.06) filtering: eliminates tail hallucination tokens while preserving natural prose!
+    let mut max_p = ptr_rf32(top_vals, 0)
+    for k in 1..K {
+        let p = ptr_rf32(top_vals, k)
+        if f64_gt(p, max_p) == 1 { max_p = p }
+    }
+    let thresh = f64_mul(max_p, f64_frac(6, 100))
+    let zero_f = f64_from_i64(0)
+    let mut keep_sum = zero_f
+    for k in 0..K {
+        let p = ptr_rf32(top_vals, k)
+        if f64_lt(p, thresh) == 1 {
+            ptr_wf32(top_vals, k, zero_f)
+        } else {
+            keep_sum = f64_add(keep_sum, p)
+        }
+    }
+
+    let coin = f64_mul(rng_f64(rng), keep_sum)
+    let mut cdf = zero_f
     for k in 0..K {
         cdf = f64_add(cdf, ptr_rf32(top_vals, k))
         if f64_gt(cdf, coin) == 1 { return ptr_r64(top_ids, k * 8) }
@@ -386,64 +408,102 @@ fn run_chat_turn(ctx: i64, user_ptr: i64, user_len: i64, pos0: i64, max_gen: i64
     let ctx_len    = ptr_r64(m, 56)
     let vocab_size = ptr_r64(m, 48)
     let eos_id     = ptr_r64(m, 88)
+    let bos_id     = ptr_r64(m, 96)
     let im_start   = ptr_r64(m, 104)
     let im_end     = ptr_r64(m, 112)
+    let l3_sh      = ptr_r64(m, 176)
+    let l3_eh      = ptr_r64(m, 184)
+    let l3_eot     = ptr_r64(m, 192)
+    let is_llama3  = if l3_sh >= 0 && l3_eh >= 0 && l3_eot >= 0 { 1 } else { 0 }
+    let stop_tok   = if is_llama3 == 1 { l3_eot } else { im_end }
 
     let sbuf = ml_alloc(512)
     let mut nt = 0
 
-    // If first turn, prepend concise system prompt in ChatML!
-    if pos0 == 0 {
-        ptr_w64(tbuf, nt * 8, im_start)  nt += 1
-        let sys = bytes("system\nEres punkAI, un asistente claro, preciso y util.")
-        let sl = push_bytes_to_ptr(sbuf, &sys)
-        nt = bpe_encode(bpe, sbuf, sl, tbuf, nt)
-        ptr_w64(tbuf, nt * 8, im_end)  nt += 1
-        let nl_s = bytes("\n")
-        let nl_l = push_bytes_to_ptr(sbuf, &nl_s)
-        nt = bpe_encode(bpe, sbuf, nl_l, tbuf, nt)
-    }
+    // Resolve newline token once for ChatML
+    let nl_s = bytes("\n")
+    let nl_l = push_bytes_to_ptr(sbuf, &nl_s)
+    let nl_tok_buf = ml_alloc(32)
+    let nl_cnt = bpe_encode(bpe, sbuf, nl_l, nl_tok_buf, 0)
+    let nl_tok = if nl_cnt > 0 { ptr_r64(nl_tok_buf, 0) } else { 198 }
 
-    // <|im_start|>user\n{user}<|im_end|>\n<|im_start|>assistant\n
-    ptr_w64(tbuf, nt * 8, im_start)  nt += 1
-    let u_hdr = bytes("user\n")
-    let ul = push_bytes_to_ptr(sbuf, &u_hdr)
-    nt = bpe_encode(bpe, sbuf, ul, tbuf, nt)
-    nt = bpe_encode(bpe, user_ptr, user_len, tbuf, nt)
-    ptr_w64(tbuf, nt * 8, im_end)  nt += 1
-    let a_hdr = bytes("\n")
-    let al = push_bytes_to_ptr(sbuf, &a_hdr)
-    nt = bpe_encode(bpe, sbuf, al, tbuf, nt)
-    ptr_w64(tbuf, nt * 8, im_start)  nt += 1
-    let a2 = bytes("assistant\n")
-    let al2 = push_bytes_to_ptr(sbuf, &a2)
-    nt = bpe_encode(bpe, sbuf, al2, tbuf, nt)
+    if is_llama3 == 1 {
+        // Official Llama-3 / Llama-3.2 Instruct chat template!
+        if pos0 == 0 {
+            ptr_w64(tbuf, nt * 8, bos_id)  nt += 1
+            ptr_w64(tbuf, nt * 8, l3_sh)   nt += 1
+            let r_sys = bytes("system")
+            let rsl = push_bytes_to_ptr(sbuf, &r_sys)
+            nt = bpe_encode(bpe, sbuf, rsl, tbuf, nt)
+            ptr_w64(tbuf, nt * 8, l3_eh)   nt += 1
+            let sp = bytes("\n\nEres punkAI, un asistente inteligente, preciso y util. Responde con claridad y sentido comun en el idioma del usuario.")
+            let spl = push_bytes_to_ptr(sbuf, &sp)
+            nt = bpe_encode(bpe, sbuf, spl, tbuf, nt)
+            ptr_w64(tbuf, nt * 8, l3_eot)  nt += 1
+        }
+        ptr_w64(tbuf, nt * 8, l3_sh)  nt += 1
+        let r_usr = bytes("user")
+        let rul = push_bytes_to_ptr(sbuf, &r_usr)
+        nt = bpe_encode(bpe, sbuf, rul, tbuf, nt)
+        ptr_w64(tbuf, nt * 8, l3_eh)  nt += 1
+        let nl2 = bytes("\n\n")
+        let nl2l = push_bytes_to_ptr(sbuf, &nl2)
+        nt = bpe_encode(bpe, sbuf, nl2l, tbuf, nt)
+        nt = bpe_encode(bpe, user_ptr, user_len, tbuf, nt)
+        ptr_w64(tbuf, nt * 8, l3_eot) nt += 1
+        ptr_w64(tbuf, nt * 8, l3_sh)  nt += 1
+        let r_ast = bytes("assistant")
+        let ral = push_bytes_to_ptr(sbuf, &r_ast)
+        nt = bpe_encode(bpe, sbuf, ral, tbuf, nt)
+        ptr_w64(tbuf, nt * 8, l3_eh)  nt += 1
+        let nl2b = bytes("\n\n")
+        let nl2bl = push_bytes_to_ptr(sbuf, &nl2b)
+        nt = bpe_encode(bpe, sbuf, nl2bl, tbuf, nt)
+    } else {
+        // Official Qwen2.5 ChatML template!
+        if pos0 == 0 {
+            ptr_w64(tbuf, nt * 8, im_start)  nt += 1
+            let sys = bytes("system\nEres punkAI, un asistente inteligente, preciso y util. Responde con claridad y sentido comun en el idioma del usuario.")
+            let sl = push_bytes_to_ptr(sbuf, &sys)
+            nt = bpe_encode(bpe, sbuf, sl, tbuf, nt)
+            ptr_w64(tbuf, nt * 8, im_end)  nt += 1
+            ptr_w64(tbuf, nt * 8, nl_tok)  nt += 1
+        }
+        ptr_w64(tbuf, nt * 8, im_start)  nt += 1
+        let u_hdr = bytes("user\n")
+        let ul = push_bytes_to_ptr(sbuf, &u_hdr)
+        nt = bpe_encode(bpe, sbuf, ul, tbuf, nt)
+        nt = bpe_encode(bpe, user_ptr, user_len, tbuf, nt)
+        ptr_w64(tbuf, nt * 8, im_end)  nt += 1
+        ptr_w64(tbuf, nt * 8, nl_tok)  nt += 1
+        ptr_w64(tbuf, nt * 8, im_start)  nt += 1
+        let a2 = bytes("assistant\n")
+        let al2 = push_bytes_to_ptr(sbuf, &a2)
+        nt = bpe_encode(bpe, sbuf, al2, tbuf, nt)
+    }
 
     // 1. Prompt prefill (skip expensive 151K logits on all prompt tokens except the very last!)
     let t_pf0 = ml_time_us()
     let mut pos = pos0
     let mut logits = 0
     for i in 0..nt {
-        if pos >= ctx_len - 2 { break }
+        if pos >= ctx_len - 4 { break }
         let need_l = if i == nt - 1 { 1 } else { 0 }
         logits = forward_gguf(m, st, pool, ptr_r64(tbuf, i * 8), pos, need_l)
         pos += 1
     }
     let pf_ms = (ml_time_us() - t_pf0) / 1000
 
-    // 2. Autoregressive streaming decode with deduplicated 64-token repetition penalty
+    // 2. Autoregressive streaming decode with deduplicated 64-token repetition penalty + Min-P
     let recent = ptr_r64(ctx, 72)
     let mut rec_n = 0
     let mut rec_pos = 0
     let t_gen0 = ml_time_us()
     let mut gen = 0
-    while gen < max_gen && pos < ctx_len - 2 {
+    while gen < max_gen && pos < ctx_len - 4 {
         if rec_n > 0 { apply_rep_penalty(logits, recent, rec_n) }
         let next = sample_topk(logits, vocab_size, temp, rng, top_ids, top_vals)
-        if next == eos_id || next == im_end {
-            // Feed <|im_end|>\n into KV-cache so next turn stays clean!
-            let _l1 = forward_gguf(m, st, pool, im_end, pos, 0)
-            pos += 1
+        if next == eos_id || next == stop_tok {
             break
         }
         ptr_w64(recent, rec_pos * 8, next)
@@ -454,8 +514,17 @@ fn run_chat_turn(ctx: i64, user_ptr: i64, user_len: i64, pos0: i64, max_gen: i64
         logits = forward_gguf(m, st, pool, next, pos, 1)
         pos += 1
     }
-
     let dt_us = ml_time_us() - t_gen0
+    // Always close the assistant turn cleanly in KV-cache so multi-turn stays 100% aligned!
+    if pos < ctx_len - 2 {
+        let _e1 = forward_gguf(m, st, pool, stop_tok, pos, 0)
+        pos += 1
+        if is_llama3 == 0 {
+            let _e2 = forward_gguf(m, st, pool, nl_tok, pos, 0)
+            pos += 1
+        }
+    }
+
     ptr_w8(sbuf, 0, 10)
     ml_write_buf(1, sbuf, 1)
     if gen > 0 && dt_us > 0 {
@@ -469,8 +538,8 @@ fn run_chat_turn(ctx: i64, user_ptr: i64, user_len: i64, pos0: i64, max_gen: i64
 fn main() -> i64 {
     let ac = argc()
     if ac < 2 {
-        println("punkAI 2.0 — Native GGUF Q4_0/Q8_0/Q6_K Multi-Core LLM Engine (100% pure punk, 0 libc!)")
-        println("Usage: punkai2 <model.gguf> [prompt|-i] [max_tokens=160] [threads=4] [temp_x100=60]")
+        println("punkAI 2.0 — Native GGUF Q4_K/Q6_K/Q4_0/Q8_0/F16/F32 Multi-Core LLM Engine (100% pure punk, 0 libc!)")
+        println("Usage: punkai2 <model.gguf> [prompt|-i] [max_tokens=256] [threads=6] [temp_x100=40]")
         return 1
     }
 
