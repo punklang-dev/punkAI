@@ -99,8 +99,8 @@ fn gguf_load(path: &VecI64, m: i64, max_ctx: i64) -> i64 {
     ptr_w64(m, 80, 1) // default neox RoPE
     ptr_w64(m, 88, 151645)
     ptr_w64(m, 96, 151643)
-    ptr_w64(m, 104, 151644)
-    ptr_w64(m, 112, 151645)
+    ptr_w64(m, 104, -1)
+    ptr_w64(m, 112, -1)
     ptr_w64(m, 176, -1)
     ptr_w64(m, 184, -1)
     ptr_w64(m, 192, -1)
@@ -251,6 +251,7 @@ fn gguf_load(path: &VecI64, m: i64, max_ctx: i64) -> i64 {
             if nh == 558326375      { ptr_w64(g_tbl, 0, toff + 1)  ptr_w64(g_tbl, 8, ttype) }  // token_embd.weight
             else if nh == 98914371  { ptr_w64(g_tbl, 16, toff + 1) ptr_w64(g_tbl, 24, ttype) } // output_norm.weight
             else if nh == 254457990 { ptr_w64(g_tbl, 32, toff + 1) ptr_w64(g_tbl, 40, ttype) } // output.weight
+            else if nh == 999794913 { ptr_w64(g_tbl, 48, toff + 1) ptr_w64(g_tbl, 56, ttype) } // rope_freqs.weight (Llama-3.2!)
         }
     }
 
@@ -258,7 +259,7 @@ fn gguf_load(path: &VecI64, m: i64, max_ctx: i64) -> i64 {
     let rem = pos % align
     let data_base = base + pos + (if rem == 0 { 0 } else { align - rem })
 
-    for gi in 0..3 {
+    for gi in 0..4 {
         let v = ptr_r64(g_tbl, gi * 16)
         if v > 0 { ptr_w64(g_tbl, gi * 16, data_base + (v - 1)) }
     }

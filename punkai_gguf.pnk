@@ -105,15 +105,21 @@ fn alloc_state(m: i64) -> i64 {
     let max_n = if hidden_dim > dim { hidden_dim } else { dim }
     ptr_w64(st, 80, ml_alloc((max_n / 32) * 40 + 64))              // x_act_q8 (40B/32)
 
-    // Precompute RoPE inverse frequencies (head_size / 2 floats)
+    // Precompute RoPE inverse frequencies (head_size / 2 floats), applying Llama-3.2 rope_freqs.weight if present!
     let half_hs = head_size / 2
     let inv_freq = ml_alloc(half_hs * 4 + 64)
     let one_f = f64_from_i64(1)
     let rbase = ptr_r64(m, 64)
     let hs_f  = f64_from_i64(head_size)
+    let g_tbl = ptr_r64(m, 160)
+    let rf_ptr = ptr_r64(g_tbl, 48)
     for k in 0..half_hs {
         let exp_v = f64_div(f64_from_i64(k * 2), hs_f)
-        ptr_wf32(inv_freq, k, f64_div(one_f, f64_pow(rbase, exp_v)))
+        let mut fr = f64_div(one_f, f64_pow(rbase, exp_v))
+        if rf_ptr != 0 {
+            fr = f64_div(fr, ptr_rf32(rf_ptr, k))
+        }
+        ptr_wf32(inv_freq, k, fr)
     }
     ptr_w64(st, 88, inv_freq)
     ptr_w64(st, 96, ml_alloc(head_size * 4 + 64))                  // rope_cs [cos, sin]
@@ -393,17 +399,37 @@ fn read_line_stdin(dst: i64, max_len: i64) -> i64 {
     return n
 }
 
-// Run one ChatML turn using persistent KV-cache starting at `pos0`, returning new `pos`!
+// Parse non-negative integer from raw byte buffer at [ptr + off .. end)
+fn parse_int_ptr(ptr: i64, off0: i64, end: i64) -> i64 {
+    let mut i = off0
+    let mut res = 0
+    while i < end {
+        let c = ptr_r8(ptr, i)
+        if c < 48 || c > 57 { break }
+        res = res * 10 + (c - 48)
+        i += 1
+    }
+    return res
+}
+
+// Run one turn using persistent KV-cache starting at `pos0`, returning new `pos`!
+// ctx layout (128 bytes):
+//   [0]=m, [8]=st, [16]=bpe, [24]=pool, [32]=rng, [40]=temp,
+//   [48]=top_ids, [56]=top_vals, [64]=tbuf, [72]=recent,
+//   [80]=sys_ptr, [88]=sys_len, [96]=studio_mode (0=cli, 1=daemon protocol)
 fn run_chat_turn(ctx: i64, user_ptr: i64, user_len: i64, pos0: i64, max_gen: i64) -> i64 {
-    let m        = ptr_r64(ctx, 0)
-    let st       = ptr_r64(ctx, 8)
-    let bpe      = ptr_r64(ctx, 16)
-    let pool     = ptr_r64(ctx, 24)
-    let rng      = ptr_r64(ctx, 32)
-    let temp     = ptr_r64(ctx, 40)
-    let top_ids  = ptr_r64(ctx, 48)
-    let top_vals = ptr_r64(ctx, 56)
-    let tbuf     = ptr_r64(ctx, 64)
+    let m           = ptr_r64(ctx, 0)
+    let st          = ptr_r64(ctx, 8)
+    let bpe         = ptr_r64(ctx, 16)
+    let pool        = ptr_r64(ctx, 24)
+    let rng         = ptr_r64(ctx, 32)
+    let temp        = ptr_r64(ctx, 40)
+    let top_ids     = ptr_r64(ctx, 48)
+    let top_vals    = ptr_r64(ctx, 56)
+    let tbuf        = ptr_r64(ctx, 64)
+    let sys_ptr     = ptr_r64(ctx, 80)
+    let sys_len     = ptr_r64(ctx, 88)
+    let studio_mode = ptr_r64(ctx, 96)
 
     let ctx_len    = ptr_r64(m, 56)
     let vocab_size = ptr_r64(m, 48)
@@ -414,7 +440,8 @@ fn run_chat_turn(ctx: i64, user_ptr: i64, user_len: i64, pos0: i64, max_gen: i64
     let l3_sh      = ptr_r64(m, 176)
     let l3_eh      = ptr_r64(m, 184)
     let l3_eot     = ptr_r64(m, 192)
-    let is_llama3  = if l3_sh >= 0 && l3_eh >= 0 && l3_eot >= 0 { 1 } else { 0 }
+    let is_chatml  = if im_start >= 0 && im_end >= 0 { 1 } else { 0 }
+    let is_llama3  = if is_chatml == 0 && l3_sh >= 0 && l3_eh >= 0 && l3_eot >= 0 { 1 } else { 0 }
     let stop_tok   = if is_llama3 == 1 { l3_eot } else { im_end }
 
     let sbuf = ml_alloc(512)
@@ -436,9 +463,10 @@ fn run_chat_turn(ctx: i64, user_ptr: i64, user_len: i64, pos0: i64, max_gen: i64
             let rsl = push_bytes_to_ptr(sbuf, &r_sys)
             nt = bpe_encode(bpe, sbuf, rsl, tbuf, nt)
             ptr_w64(tbuf, nt * 8, l3_eh)   nt += 1
-            let sp = bytes("\n\nEres punkAI, un asistente inteligente, preciso y util. Responde con claridad y sentido comun en el idioma del usuario.")
-            let spl = push_bytes_to_ptr(sbuf, &sp)
-            nt = bpe_encode(bpe, sbuf, spl, tbuf, nt)
+            let nl2s = bytes("\n\n")
+            let nl2sl = push_bytes_to_ptr(sbuf, &nl2s)
+            nt = bpe_encode(bpe, sbuf, nl2sl, tbuf, nt)
+            nt = bpe_encode(bpe, sys_ptr, sys_len, tbuf, nt)
             ptr_w64(tbuf, nt * 8, l3_eot)  nt += 1
         }
         ptr_w64(tbuf, nt * 8, l3_sh)  nt += 1
@@ -460,12 +488,13 @@ fn run_chat_turn(ctx: i64, user_ptr: i64, user_len: i64, pos0: i64, max_gen: i64
         let nl2bl = push_bytes_to_ptr(sbuf, &nl2b)
         nt = bpe_encode(bpe, sbuf, nl2bl, tbuf, nt)
     } else {
-        // Official Qwen2.5 ChatML template!
+        // Official ChatML template (Dolphin 3.0 + Qwen2.5!)
         if pos0 == 0 {
             ptr_w64(tbuf, nt * 8, im_start)  nt += 1
-            let sys = bytes("system\nEres punkAI, un asistente inteligente, preciso y util. Responde con claridad y sentido comun en el idioma del usuario.")
-            let sl = push_bytes_to_ptr(sbuf, &sys)
-            nt = bpe_encode(bpe, sbuf, sl, tbuf, nt)
+            let sys_hdr = bytes("system\n")
+            let shl = push_bytes_to_ptr(sbuf, &sys_hdr)
+            nt = bpe_encode(bpe, sbuf, shl, tbuf, nt)
+            nt = bpe_encode(bpe, sys_ptr, sys_len, tbuf, nt)
             ptr_w64(tbuf, nt * 8, im_end)  nt += 1
             ptr_w64(tbuf, nt * 8, nl_tok)  nt += 1
         }
@@ -525,42 +554,60 @@ fn run_chat_turn(ctx: i64, user_ptr: i64, user_len: i64, pos0: i64, max_gen: i64
         }
     }
 
-    ptr_w8(sbuf, 0, 10)
-    ml_write_buf(1, sbuf, 1)
-    if gen > 0 && dt_us > 0 {
-        let tps_x10 = (gen * 10000000) / dt_us
-        println("[punkAI 2.0] prefill {} toks ({} ms) | decode {} toks in {} ms ({}.{} tok/s)",
-            nt, pf_ms, gen, dt_us / 1000, tps_x10 / 10, tps_x10 % 10)
+    if studio_mode == 1 {
+        // Emit record separator 0x1E + machine-readable stats line for punkAI Studio GUI!
+        ptr_w8(sbuf, 0, 30)
+        ml_write_buf(1, sbuf, 1)
+        let tps_x10 = if gen > 0 && dt_us > 0 { (gen * 10000000) / dt_us } else { 0 }
+        println("STATS {} {} {} {} {} {}", nt, pf_ms, gen, dt_us / 1000, tps_x10, pos)
+    } else {
+        ptr_w8(sbuf, 0, 10)
+        ml_write_buf(1, sbuf, 1)
+        if gen > 0 && dt_us > 0 {
+            let tps_x10 = (gen * 10000000) / dt_us
+            println("[punkAI 3.0] prefill {} toks ({} ms) | decode {} toks in {} ms ({}.{} tok/s)",
+                nt, pf_ms, gen, dt_us / 1000, tps_x10 / 10, tps_x10 % 10)
+        }
     }
     return pos
+}
+
+fn unescape_us_to_nl(buf: i64, n: i64) -> void {
+    for i in 0..n {
+        if ptr_r8(buf, i) == 31 { ptr_w8(buf, i, 10) }
+    }
 }
 
 fn main() -> i64 {
     let ac = argc()
     if ac < 2 {
-        println("punkAI 2.0 — Native GGUF Q4_K/Q6_K/Q4_0/Q8_0/F16/F32 Multi-Core LLM Engine (100% pure punk, 0 libc!)")
-        println("Usage: punkai2 <model.gguf> [prompt|-i] [max_tokens=256] [threads=6] [temp_x100=40]")
+        println("punkAI 3.0 — Native GGUF Q4_K/Q6_K/Q4_0/Q8_0/F16/F32 Multi-Core LLM Engine (100% pure punk, 0 libc!)")
+        println("Usage: punkai2 <model.gguf> [prompt|-i|--studio] [max_tokens=256] [threads=6] [temp_x100=40]")
         return 1
     }
 
     let mut mpath = vec_new()
     argv_read(1, &mut mpath)
 
-    let mut max_tokens = 160
-    let mut n_threads = 4
-    let mut temp_x100 = 60
+    let mut max_tokens = 256
+    let mut n_threads = 6
+    let mut temp_x100 = 40
     let mut interactive = 0
-    let pbuf = ml_alloc(4096)
+    let mut studio_mode = 0
+    let pbuf = ml_alloc(32768)
     let mut plen = 0
 
     if ac >= 3 {
         let mut a2 = vec_new()
         argv_read(2, &mut a2)
-        if vec_len(&a2) == 2 && vec_get(&a2, 0) == 45 && vec_get(&a2, 1) == 105 {
+        let l2 = vec_len(&a2)
+        if l2 == 2 && vec_get(&a2, 0) == 45 && vec_get(&a2, 1) == 105 {
             interactive = 1
+        } else if l2 == 8 && vec_get(&a2, 0) == 45 && vec_get(&a2, 1) == 45 && vec_get(&a2, 2) == 115 && vec_get(&a2, 3) == 116 {
+            studio_mode = 1
         } else {
-            plen = vec_len(&a2)
-            if plen > 4000 { plen = 4000 }
+            plen = l2
+            if plen > 32000 { plen = 32000 }
             for i in 0..plen { ptr_w8(pbuf, i, vec_get(&a2, i)) }
         }
     } else {
@@ -584,14 +631,14 @@ fn main() -> i64 {
     let _nt = ml_pool_init(pool, n_threads)
     let load_ms = (ml_time_us() - t0) / 1000
 
-    println("[punkAI 2.0] GGUF ready in {} ms | layers={} dim={} hidden={} heads={}/{} vocab={} threads={}",
-        load_ms, ptr_r64(m, 24), ptr_r64(m, 8), ptr_r64(m, 16),
-        ptr_r64(m, 32), ptr_r64(m, 40), ptr_r64(m, 48), n_threads)
-
     let rng = ml_alloc(16)
     let mut seed = ml_time_us()
     if seed == 0 { seed = 42 }
     ptr_w64(rng, 0, seed)
+
+    let sys_buf = ml_alloc(8192)
+    let def_sys = bytes("Eres punkAI, un asistente directo, libre de sermones, inteligente y preciso. Responde siempre con claridad en el idioma del usuario.")
+    let def_sys_len = push_bytes_to_ptr(sys_buf, &def_sys)
 
     let ctx = ml_alloc(128)
     ptr_w64(ctx, 0, m)
@@ -602,27 +649,82 @@ fn main() -> i64 {
     ptr_w64(ctx, 40, temp_x100)
     ptr_w64(ctx, 48, ml_alloc(64 * 8))
     ptr_w64(ctx, 56, ml_alloc(64 * 4))
-    ptr_w64(ctx, 64, ml_alloc(4096 * 8))
-    ptr_w64(ctx, 72, ml_alloc(64 * 8)) // recent ring buffer for repetition penalty
+    ptr_w64(ctx, 64, ml_alloc(8192 * 8))
+    ptr_w64(ctx, 72, ml_alloc(64 * 8))
+    ptr_w64(ctx, 80, sys_buf)
+    ptr_w64(ctx, 88, def_sys_len)
+    ptr_w64(ctx, 96, studio_mode)
 
-    if interactive == 1 {
-        println("[punkAI 2.0] Chat interactivo (/reset reinicia contexto, linea vacia para salir):")
+    if studio_mode == 1 {
+        println("READY {} {} {} {} {} {} {}",
+            load_ms, ptr_r64(m, 24), ptr_r64(m, 8), ptr_r64(m, 16),
+            ptr_r64(m, 48), n_threads, ptr_r64(m, 56))
+        let mut pos = 0
+        while true {
+            let n = read_line_stdin(pbuf, 32000)
+            if n < 0 { break }
+            if n == 0 { continue }
+            // QUIT
+            if n >= 4 && ptr_r8(pbuf, 0) == 81 && ptr_r8(pbuf, 1) == 85 && ptr_r8(pbuf, 2) == 73 && ptr_r8(pbuf, 3) == 84 {
+                break
+            }
+            // RESET
+            if n >= 5 && ptr_r8(pbuf, 0) == 82 && ptr_r8(pbuf, 1) == 69 && ptr_r8(pbuf, 2) == 83 && ptr_r8(pbuf, 3) == 69 && ptr_r8(pbuf, 4) == 84 {
+                pos = 0
+                println("OK_RESET")
+                continue
+            }
+            // SYS <system_prompt with 0x1F for newlines>
+            if n >= 4 && ptr_r8(pbuf, 0) == 83 && ptr_r8(pbuf, 1) == 89 && ptr_r8(pbuf, 2) == 83 && ptr_r8(pbuf, 3) == 32 {
+                let sl = n - 4
+                let cl = if sl > 8000 { 8000 } else { sl }
+                for i in 0..cl { ptr_w8(sys_buf, i, ptr_r8(pbuf, 4 + i)) }
+                unescape_us_to_nl(sys_buf, cl)
+                ptr_w64(ctx, 88, cl)
+                pos = 0
+                println("OK_SYS")
+                continue
+            }
+            // TURN <max_toks> <temp_x100> <message with 0x1F for newlines>
+            if n >= 6 && ptr_r8(pbuf, 0) == 84 && ptr_r8(pbuf, 1) == 85 && ptr_r8(pbuf, 2) == 82 && ptr_r8(pbuf, 3) == 78 && ptr_r8(pbuf, 4) == 32 {
+                let mut sp1 = 5
+                while sp1 < n && ptr_r8(pbuf, sp1) != 32 { sp1 += 1 }
+                let mt = parse_int_ptr(pbuf, 5, sp1)
+                let mut sp2 = sp1 + 1
+                while sp2 < n && ptr_r8(pbuf, sp2) != 32 { sp2 += 1 }
+                let tp = parse_int_ptr(pbuf, sp1 + 1, sp2)
+                let msg_off = sp2 + 1
+                let msg_len = if msg_off < n { n - msg_off } else { 0 }
+                unescape_us_to_nl(pbuf + msg_off, msg_len)
+                ptr_w64(ctx, 40, tp)
+                let use_mt = if mt > 0 { mt } else { max_tokens }
+                pos = run_chat_turn(ctx, pbuf + msg_off, msg_len, pos, use_mt)
+                continue
+            }
+        }
+    } else if interactive == 1 {
+        println("[punkAI 3.0] GGUF ready in {} ms | layers={} dim={} hidden={} heads={}/{} vocab={} threads={}",
+            load_ms, ptr_r64(m, 24), ptr_r64(m, 8), ptr_r64(m, 16),
+            ptr_r64(m, 32), ptr_r64(m, 40), ptr_r64(m, 48), n_threads)
+        println("[punkAI 3.0] Chat interactivo (/reset reinicia contexto, linea vacia para salir):")
         let pfx = ml_alloc(16)
-        ptr_w8(pfx, 0, 10) ptr_w8(pfx, 1, 84) ptr_w8(pfx, 2, 117) ptr_w8(pfx, 3, 62) ptr_w8(pfx, 4, 32) // "\nTu> "
+        ptr_w8(pfx, 0, 10) ptr_w8(pfx, 1, 84) ptr_w8(pfx, 2, 117) ptr_w8(pfx, 3, 62) ptr_w8(pfx, 4, 32)
         let mut pos = 0
         while true {
             ml_write_buf(1, pfx, 5)
-            let n = read_line_stdin(pbuf, 2048)
+            let n = read_line_stdin(pbuf, 8192)
             if n <= 0 { break }
-            // Check /reset command
             if n == 6 && ptr_r8(pbuf, 0) == 47 && ptr_r8(pbuf, 1) == 114 && ptr_r8(pbuf, 2) == 101 && ptr_r8(pbuf, 3) == 115 && ptr_r8(pbuf, 4) == 101 && ptr_r8(pbuf, 5) == 116 {
                 pos = 0
-                println("[punkAI 2.0] Contexto reiniciado.")
+                println("[punkAI 3.0] Contexto reiniciado.")
                 continue
             }
             pos = run_chat_turn(ctx, pbuf, n, pos, max_tokens)
         }
     } else {
+        println("[punkAI 3.0] GGUF ready in {} ms | layers={} dim={} hidden={} heads={}/{} vocab={} threads={}",
+            load_ms, ptr_r64(m, 24), ptr_r64(m, 8), ptr_r64(m, 16),
+            ptr_r64(m, 32), ptr_r64(m, 40), ptr_r64(m, 48), n_threads)
         let _p = run_chat_turn(ctx, pbuf, plen, 0, max_tokens)
     }
 

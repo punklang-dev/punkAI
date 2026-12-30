@@ -1,0 +1,39 @@
+// ============================================================================
+// ai/studio_gen.pnk — 100% Pure `punk` Studio UI Generator (0 libc!)
+// Compiles to a tiny static ELF64 binary and emits ai/studio/{index.html,style.css,app.js}
+// ============================================================================
+
+fn st_str(b: &mut VecI64, s: &VecI64) -> void {
+    let n = vec_len(s)
+    for i in 0..n { vec_push(b, vec_get(s, i)) }
+}
+
+fn st_ln(b: &mut VecI64, s: &VecI64) -> void {
+    st_str(b, s)
+    vec_push(b, 10)
+}
+
+import "studio_html.pnk"
+import "studio_css.pnk"
+import "studio_js.pnk"
+
+fn main() -> i64 {
+    let mut html = vec_new()
+    gen_studio_html(&mut html)
+    let p_h = bytes("studio/index.html")
+    let nh = fs_write_vpath(&p_h, &html)
+
+    let mut css = vec_new()
+    gen_studio_css(&mut css)
+    let p_c = bytes("studio/style.css")
+    let nc = fs_write_vpath(&p_c, &css)
+
+    let mut js = vec_new()
+    gen_studio_js(&mut js)
+    let p_j = bytes("studio/app.js")
+    let nj = fs_write_vpath(&p_j, &js)
+
+    println("[punkAI Studio 3.0] UI generada en punk puro (0 libc): html={} B | css={} B | js={} B", nh, nc, nj)
+    if nh > 1000 && nc > 1000 && nj > 1000 { return 0 }
+    return 1
+}
