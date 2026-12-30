@@ -1,0 +1,289 @@
+// ============================================================================
+// ai/bpe_gguf.pnk — 100% Pure `punk` GPT-2 / Qwen2.5 / Llama-3 BPE Tokenizer
+// Zero C, Zero libc!
+// - Exact GPT-2 bytes_to_unicode() <-> UTF-8 byte decoder (full Spanish/UTF-8!)
+// - 524,288-slot O(1) vocabulary hash table over all 151,936 Qwen2.5 tokens
+// - 524,288-slot O(1) BPE merge-rank hash table over all 151,387 merges
+// ============================================================================
+
+// BPE state struct (128 bytes):
+//   [0]  = vocab_size
+//   [8]  = tok_ptrs
+//   [16] = tok_lens
+//   [24] = vocab_ht (i64[524288]: id + 1, 0 = empty)
+//   [32] = merge_k  (i64[524288]: (t0 << 24) | (t1 + 1), 0 = empty)
+//   [40] = merge_r  (i64[524288]: rank 0..n_merges-1)
+//   [48] = b2u      (i64[256]: byte -> unicode cp)
+//   [56] = u2b      (i64[512]: unicode cp -> byte, -1 if unmapped)
+//   [64] = scratch  (8192 B working buffer)
+
+fn bpe_eq(p1: i64, l1: i64, p2: i64, l2: i64) -> i64 {
+    if l1 != l2 { return 0 }
+    for i in 0..l1 {
+        if ptr_r8(p1, i) != ptr_r8(p2, i) { return 0 }
+    }
+    return 1
+}
+
+fn bpe_vocab_lookup(bpe: i64, ptr: i64, len: i64) -> i64 {
+    let ht = ptr_r64(bpe, 24)
+    let ptrs = ptr_r64(bpe, 8)
+    let lens = ptr_r64(bpe, 16)
+    let mut slot = gguf_fnv(ptr, len) & 524287
+    while true {
+        let ent = ptr_r64(ht, slot * 8)
+        if ent == 0 { return -1 }
+        let id = ent - 1
+        if bpe_eq(ptr_r64(ptrs, id * 8), ptr_r64(lens, id * 8), ptr, len) == 1 {
+            return id
+        }
+        slot = (slot + 1) & 524287
+    }
+    return -1
+}
+
+fn bpe_merge_rank(bpe: i64, t0: i64, t1: i64) -> i64 {
+    let mk = ptr_r64(bpe, 32)
+    let mr = ptr_r64(bpe, 40)
+    let key = (t0 << 24) | (t1 + 1)
+    let mut slot = ((t0 * 2654435761) ^ (t1 * 2246822519)) & 524287
+    while true {
+        let k = ptr_r64(mk, slot * 8)
+        if k == 0 { return -1 }
+        if k == key { return ptr_r64(mr, slot * 8) }
+        slot = (slot + 1) & 524287
+    }
+    return -1
+}
+
+fn bpe_init(m: i64) -> i64 {
+    let vs    = ptr_r64(m, 48)
+    let ptrs  = ptr_r64(m, 120)
+    let lens  = ptr_r64(m, 128)
+    let nm    = ptr_r64(m, 136)
+    let mptrs = ptr_r64(m, 144)
+    let mlens = ptr_r64(m, 152)
+
+    let bpe = ml_alloc(128)
+    let vht = ml_alloc(524288 * 8)
+    let mk  = ml_alloc(524288 * 8)
+    let mr  = ml_alloc(524288 * 8)
+    let b2u = ml_alloc(256 * 8)
+    let u2b = ml_alloc(512 * 8)
+    let scr = ml_alloc(8192)
+
+    ptr_w64(bpe, 0, vs)
+    ptr_w64(bpe, 8, ptrs)
+    ptr_w64(bpe, 16, lens)
+    ptr_w64(bpe, 24, vht)
+    ptr_w64(bpe, 32, mk)
+    ptr_w64(bpe, 40, mr)
+    ptr_w64(bpe, 48, b2u)
+    ptr_w64(bpe, 56, u2b)
+    ptr_w64(bpe, 64, scr)
+
+    // 1. Build exact GPT-2 byte <-> unicode tables
+    for i in 0..512 { ptr_w64(u2b, i * 8, -1) }
+    let mut extra = 0
+    for b in 0..256 {
+        let mut cp = 0
+        if (b >= 33 && b <= 126) || (b >= 161 && b <= 172) || (b >= 174 && b <= 255) {
+            cp = b
+        } else {
+            cp = 256 + extra
+            extra += 1
+        }
+        ptr_w64(b2u, b * 8, cp)
+        ptr_w64(u2b, cp * 8, b)
+    }
+
+    // 2. Index all vocab tokens into 524,288-slot hash table
+    for id in 0..vs {
+        let p = ptr_r64(ptrs, id * 8)
+        let l = ptr_r64(lens, id * 8)
+        let mut slot = gguf_fnv(p, l) & 524287
+        while ptr_r64(vht, slot * 8) != 0 { slot = (slot + 1) & 524287 }
+        ptr_w64(vht, slot * 8, id + 1)
+    }
+
+    // 3. Index all BPE merge pairs ("A B") -> rank
+    for r in 0..nm {
+        let mp = ptr_r64(mptrs, r * 8)
+        let ml = ptr_r64(mlens, r * 8)
+        let mut sp = -1
+        for k in 0..ml {
+            if ptr_r8(mp, k) == 32 { sp = k  break }
+        }
+        if sp > 0 && sp + 1 < ml {
+            let t0 = bpe_vocab_lookup(bpe, mp, sp)
+            let t1 = bpe_vocab_lookup(bpe, mp + sp + 1, ml - sp - 1)
+            if t0 >= 0 && t1 >= 0 {
+                let key = (t0 << 24) | (t1 + 1)
+                let mut slot = ((t0 * 2654435761) ^ (t1 * 2246822519)) & 524287
+                while ptr_r64(mk, slot * 8) != 0 { slot = (slot + 1) & 524287 }
+                ptr_w64(mk, slot * 8, key)
+                ptr_w64(mr, slot * 8, r)
+            }
+        }
+    }
+    return bpe
+}
+
+// Stream decoded GPT-2 BPE token straight to stdout as exact UTF-8!
+fn bpe_emit(bpe: i64, token: i64) -> void {
+    let vs = ptr_r64(bpe, 0)
+    if token < 0 || token >= vs { return }
+    let p = ptr_r64(ptr_r64(bpe, 8), token * 8)
+    let n = ptr_r64(ptr_r64(bpe, 16), token * 8)
+    let u2b = ptr_r64(bpe, 56)
+    let scr = ptr_r64(bpe, 64)
+
+    let mut out_n = 0
+    let mut i = 0
+    while i < n && out_n < 4000 {
+        let b0 = ptr_r8(p, i)
+        if b0 < 128 {
+            let ob = ptr_r64(u2b, b0 * 8)
+            ptr_w8(scr, out_n, if ob >= 0 { ob } else { b0 })
+            out_n += 1
+            i += 1
+        } else if (b0 & 224) == 192 && i + 1 < n {
+            let b1 = ptr_r8(p, i + 1)
+            let cp = ((b0 & 31) << 6) | (b1 & 63)
+            if cp < 512 && ptr_r64(u2b, cp * 8) >= 0 {
+                ptr_w8(scr, out_n, ptr_r64(u2b, cp * 8))
+                out_n += 1
+            } else {
+                ptr_w8(scr, out_n, b0)  ptr_w8(scr, out_n + 1, b1)
+                out_n += 2
+            }
+            i += 2
+        } else {
+            ptr_w8(scr, out_n, b0)
+            out_n += 1
+            i += 1
+        }
+    }
+    if out_n > 0 { ml_write_buf(1, scr, out_n) }
+}
+
+// Encode one chunk raw_ptr[0..raw_len] into out_toks starting at nt0, returning new nt
+fn bpe_encode_chunk(bpe: i64, raw_ptr: i64, raw_len: i64, out_toks: i64, nt0: i64) -> i64 {
+    let b2u  = ptr_r64(bpe, 48)
+    let ptrs = ptr_r64(bpe, 8)
+    let lens = ptr_r64(bpe, 16)
+    let scr  = ptr_r64(bpe, 64)
+    let tmp  = scr + 4096
+
+    // Map each raw byte -> GPT-2 unicode UTF-8 -> initial single-byte token id
+    let mut nt = 0
+    for i in 0..raw_len {
+        let b = ptr_r8(raw_ptr, i)
+        let cp = ptr_r64(b2u, b * 8)
+        let mut sl = 1
+        if cp < 128 {
+            ptr_w8(scr, 0, cp)
+        } else {
+            ptr_w8(scr, 0, 192 | (cp >> 6))
+            ptr_w8(scr, 1, 128 | (cp & 63))
+            sl = 2
+        }
+        let id = bpe_vocab_lookup(bpe, scr, sl)
+        if id >= 0 && nt < 500 {
+            ptr_w64(tmp, nt * 8, id)
+            nt += 1
+        }
+    }
+
+    // Lowest-rank BPE merge loop
+    while nt >= 2 {
+        let mut best_rank = 1000000000
+        let mut best_idx = -1
+        for j in 0..(nt - 1) {
+            let r = bpe_merge_rank(bpe, ptr_r64(tmp, j * 8), ptr_r64(tmp, (j + 1) * 8))
+            if r >= 0 && r < best_rank {
+                best_rank = r
+                best_idx = j
+            }
+        }
+        if best_idx < 0 { break }
+        let t0 = ptr_r64(tmp, best_idx * 8)
+        let t1 = ptr_r64(tmp, (best_idx + 1) * 8)
+        let p0 = ptr_r64(ptrs, t0 * 8)  let l0 = ptr_r64(lens, t0 * 8)
+        let p1 = ptr_r64(ptrs, t1 * 8)  let l1 = ptr_r64(lens, t1 * 8)
+        for a in 0..l0 { ptr_w8(scr, a, ptr_r8(p0, a)) }
+        for c in 0..l1 { ptr_w8(scr, l0 + c, ptr_r8(p1, c)) }
+        let mid = bpe_vocab_lookup(bpe, scr, l0 + l1)
+        if mid < 0 { break }
+        ptr_w64(tmp, best_idx * 8, mid)
+        let mut k = best_idx + 1
+        while k < nt - 1 {
+            ptr_w64(tmp, k * 8, ptr_r64(tmp, (k + 1) * 8))
+            k += 1
+        }
+        nt -= 1
+    }
+
+    for i in 0..nt {
+        ptr_w64(out_toks, (nt0 + i) * 8, ptr_r64(tmp, i * 8))
+    }
+    return nt0 + nt
+}
+
+// Classify byte for Qwen2-style pre-tokenization:
+//   0 = space/tab, 1 = newline/cr, 2 = letter (ASCII A-Za-z or UTF-8 >= 128), 3 = digit, 4 = punctuation
+fn bpe_char_class(c: i64) -> i64 {
+    if c == 32 || c == 9 { return 0 }
+    if c == 10 || c == 13 { return 1 }
+    if (c >= 65 && c <= 90) || (c >= 97 && c <= 122) || c >= 128 { return 2 }
+    if c >= 48 && c <= 57 { return 3 }
+    return 4
+}
+
+// Qwen2-compatible pre-tokenizer: splits words (with optional leading space), single digits,
+// punctuation runs, and newlines cleanly before BPE merging!
+fn bpe_encode(bpe: i64, text_ptr: i64, text_len: i64, out_toks: i64, nt0: i64) -> i64 {
+    let mut nt = nt0
+    let mut i = 0
+    while i < text_len {
+        let start = i
+        let c0 = ptr_r8(text_ptr, i)
+        let cls0 = bpe_char_class(c0)
+        if cls0 == 1 {
+            // Newline chunk
+            i += 1
+            nt = bpe_encode_chunk(bpe, text_ptr + start, i - start, out_toks, nt)
+            continue
+        }
+        if cls0 == 3 {
+            // Single digit (Qwen2 tokenizes each digit individually!)
+            i += 1
+            nt = bpe_encode_chunk(bpe, text_ptr + start, 1, out_toks, nt)
+            continue
+        }
+        if cls0 == 0 {
+            // Space: attach to following letter run if next is letter, else emit space/punct run
+            i += 1
+            if i < text_len {
+                let nc = bpe_char_class(ptr_r8(text_ptr, i))
+                if nc == 2 {
+                    while i < text_len && bpe_char_class(ptr_r8(text_ptr, i)) == 2 { i += 1 }
+                } else if nc == 4 {
+                    while i < text_len && bpe_char_class(ptr_r8(text_ptr, i)) == 4 { i += 1 }
+                }
+            }
+            nt = bpe_encode_chunk(bpe, text_ptr + start, i - start, out_toks, nt)
+            continue
+        }
+        if cls0 == 2 {
+            // Letter run (incl. UTF-8 accented Spanish letters!)
+            while i < text_len && bpe_char_class(ptr_r8(text_ptr, i)) == 2 { i += 1 }
+            nt = bpe_encode_chunk(bpe, text_ptr + start, i - start, out_toks, nt)
+            continue
+        }
+        // Punctuation run
+        while i < text_len && bpe_char_class(ptr_r8(text_ptr, i)) == 4 { i += 1 }
+        nt = bpe_encode_chunk(bpe, text_ptr + start, i - start, out_toks, nt)
+    }
+    return nt
+}

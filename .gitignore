@@ -1,4 +1,6 @@
 punkai
+punkai2
 quantize
 models/*.bin
 models/*.pq8
+models/*.gguf

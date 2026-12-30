@@ -1,0 +1,269 @@
+// ============================================================================
+// ai/gguf.pnk — 100% Pure `punk` Native GGUF v3 Parser (0 C, 0 libc!)
+// Zero-copy mmap loader for Qwen2 / Qwen2.5 / Llama-3 GGUF models.
+// Extracts architecture hyperparameters, token vocab, BPE merges, and exact
+// [data_ptr, ggml_type] descriptors for every global and per-layer tensor!
+//
+// GGUF Model struct `m` (256 bytes):
+//   [0]   = base_mmap_ptr
+//   [8]   = dim (embedding_length)
+//   [16]  = hidden_dim (feed_forward_length)
+//   [24]  = n_layers (block_count)
+//   [32]  = n_heads (head_count)
+//   [40]  = n_kv_heads (head_count_kv)
+//   [48]  = vocab_size
+//   [56]  = ctx_len (capped for low-RAM laptop safety, e.g. 2048)
+//   [64]  = rope_freq_base (f64 bits)
+//   [72]  = rms_eps (f64 bits)
+//   [80]  = is_neox_rope (1 for qwen2, 0 for llama)
+//   [88]  = eos_id
+//   [96]  = bos_id
+//   [104] = im_start_id
+//   [112] = im_end_id
+//   [120] = tok_ptrs (i64[vocab_size])
+//   [128] = tok_lens (i64[vocab_size])
+//   [136] = n_merges
+//   [144] = merge_ptrs (i64[n_merges])
+//   [152] = merge_lens (i64[n_merges])
+//   [160] = globals_tbl (16B each: [ptr, ttype] for 0=embd, 1=out_norm, 2=output)
+//   [168] = layers_tbl  (per layer: 12 slots * 16B = 192B/layer):
+//           0=attn_norm, 1=wq, 2=bq, 3=wk, 4=bk, 5=wv, 6=bv,
+//           7=wo, 8=ffn_norm, 9=w1(gate), 10=w2(down), 11=w3(up)
+// ============================================================================
+
+fn gguf_fnv(ptr: i64, len: i64) -> i64 {
+    let mut h = 2166136261
+    for i in 0..len {
+        h = ((h ^ ptr_r8(ptr, i)) * 16777619) & 4294967295
+    }
+    return h
+}
+
+fn gguf_scalar_size(vt: i64) -> i64 {
+    if vt == 0 || vt == 1 || vt == 7 { return 1 }
+    if vt == 2 || vt == 3 { return 2 }
+    if vt == 4 || vt == 5 || vt == 6 { return 4 }
+    if vt == 10 || vt == 11 || vt == 12 { return 8 }
+    return 0
+}
+
+fn gguf_skip_val(base: i64, pos0: i64, vt: i64) -> i64 {
+    let mut pos = pos0
+    if vt == 8 {
+        let slen = ptr_r64(base, pos)
+        return pos + 8 + slen
+    }
+    if vt == 9 {
+        let et = ptr_ru32(base, pos)
+        let cnt = ptr_r64(base, pos + 4)
+        pos += 12
+        if et == 8 {
+            for i in 0..cnt {
+                let sl = ptr_r64(base, pos)
+                pos += 8 + sl
+            }
+            return pos
+        }
+        return pos + cnt * gguf_scalar_size(et)
+    }
+    return pos + gguf_scalar_size(vt)
+}
+
+fn gguf_read_int(base: i64, pos: i64, vt: i64) -> i64 {
+    if vt == 4 { return ptr_ru32(base, pos) }
+    if vt == 5 { return ptr_r32(base, pos) }
+    if vt == 10 || vt == 11 { return ptr_r64(base, pos) }
+    if vt == 0 || vt == 7 { return ptr_r8(base, pos) }
+    return 0
+}
+
+fn gguf_load(path: &VecI64, m: i64, max_ctx: i64) -> i64 {
+    let base = ml_mmap_file(path)
+    if base == 0 { return 0 }
+    if ptr_ru32(base, 0) != 1179993927 { // "GGUF"
+        println("error: not a GGUF file")
+        return 0
+    }
+    let ver       = ptr_ru32(base, 4)
+    let n_tensors = ptr_r64(base, 8)
+    let n_kv      = ptr_r64(base, 16)
+
+    // Defaults
+    ptr_w64(m, 0, base)
+    ptr_w64(m, 56, max_ctx)
+    ptr_w64(m, 64, f64_from_i64(1000000)) // default rope_freq_base
+    ptr_w64(m, 72, f64_div(f64_from_i64(1), f64_from_i64(1000000))) // default 1e-6
+    ptr_w64(m, 80, 1) // default neox RoPE
+    ptr_w64(m, 88, 151645)
+    ptr_w64(m, 96, 151643)
+    ptr_w64(m, 104, 151644)
+    ptr_w64(m, 112, 151645)
+
+    let mut align = 32
+    let mut pos = 24
+
+    for ki in 0..n_kv {
+        let klen = ptr_r64(base, pos)
+        let kptr = base + pos + 8
+        pos += 8 + klen
+        let vt = ptr_ru32(base, pos)
+        pos += 4
+        let kh = gguf_fnv(kptr, klen)
+
+        if kh == 721351988 && vt == 8 { // general.architecture
+            let sl = ptr_r64(base, pos)
+            let ah = gguf_fnv(base + pos + 8, sl)
+            if ah == 4097710124 { ptr_w64(m, 80, 1) } // qwen2 -> neox
+            else if ah == 2205035670 { ptr_w64(m, 80, 0) } // llama -> normal
+            pos += 8 + sl
+        } else if kh == 2865725640 { // general.alignment
+            align = gguf_read_int(base, pos, vt)
+            pos = gguf_skip_val(base, pos, vt)
+        } else if kh == 3325904683 || kh == 4289877753 { // block_count
+            ptr_w64(m, 24, gguf_read_int(base, pos, vt))
+            pos = gguf_skip_val(base, pos, vt)
+        } else if kh == 225275480 || kh == 3863406650 { // embedding_length
+            ptr_w64(m, 8, gguf_read_int(base, pos, vt))
+            pos = gguf_skip_val(base, pos, vt)
+        } else if kh == 3832261525 || kh == 3853882699 { // feed_forward_length
+            ptr_w64(m, 16, gguf_read_int(base, pos, vt))
+            pos = gguf_skip_val(base, pos, vt)
+        } else if kh == 947799572 || kh == 2604964878 { // head_count
+            ptr_w64(m, 32, gguf_read_int(base, pos, vt))
+            pos = gguf_skip_val(base, pos, vt)
+        } else if kh == 713811176 || kh == 2586238154 { // head_count_kv
+            ptr_w64(m, 40, gguf_read_int(base, pos, vt))
+            pos = gguf_skip_val(base, pos, vt)
+        } else if kh == 1142795182 || kh == 2014079712 { // context_length
+            let cl = gguf_read_int(base, pos, vt)
+            ptr_w64(m, 56, if cl < max_ctx { cl } else { max_ctx })
+            pos = gguf_skip_val(base, pos, vt)
+        } else if kh == 3355130870 || kh == 171801232 { // rope.freq_base (f32)
+            if vt == 6 { ptr_w64(m, 64, ptr_rf32(base + pos, 0)) }
+            pos = gguf_skip_val(base, pos, vt)
+        } else if kh == 1069590770 || kh == 3828658748 { // rms_epsilon (f32)
+            if vt == 6 { ptr_w64(m, 72, ptr_rf32(base + pos, 0)) }
+            pos = gguf_skip_val(base, pos, vt)
+        } else if kh == 344763914 { // eos_token_id
+            ptr_w64(m, 88, gguf_read_int(base, pos, vt))
+            pos = gguf_skip_val(base, pos, vt)
+        } else if kh == 1910708085 { // bos_token_id
+            ptr_w64(m, 96, gguf_read_int(base, pos, vt))
+            pos = gguf_skip_val(base, pos, vt)
+        } else if kh == 999749181 && vt == 9 { // tokenizer.ggml.tokens
+            let _et = ptr_ru32(base, pos)
+            let vs = ptr_r64(base, pos + 4)
+            pos += 12
+            ptr_w64(m, 48, vs)
+            let tptrs = ml_alloc(vs * 8 + 64)
+            let tlens = ml_alloc(vs * 8 + 64)
+            ptr_w64(m, 120, tptrs)
+            ptr_w64(m, 128, tlens)
+            for ti in 0..vs {
+                let sl = ptr_r64(base, pos)
+                let sp = base + pos + 8
+                ptr_w64(tptrs, ti * 8, sp)
+                ptr_w64(tlens, ti * 8, sl)
+                let th = gguf_fnv(sp, sl)
+                if th == 1561248782 { ptr_w64(m, 104, ti) } // <|im_start|>
+                else if th == 378558539 { ptr_w64(m, 112, ti) } // <|im_end|>
+                pos += 8 + sl
+            }
+        } else if kh == 3375919402 && vt == 9 { // tokenizer.ggml.merges
+            let _et = ptr_ru32(base, pos)
+            let nm = ptr_r64(base, pos + 4)
+            pos += 12
+            ptr_w64(m, 136, nm)
+            let mptrs = ml_alloc(nm * 8 + 64)
+            let mlens = ml_alloc(nm * 8 + 64)
+            ptr_w64(m, 144, mptrs)
+            ptr_w64(m, 152, mlens)
+            for mi in 0..nm {
+                let sl = ptr_r64(base, pos)
+                ptr_w64(mptrs, mi * 8, base + pos + 8)
+                ptr_w64(mlens, mi * 8, sl)
+                pos += 8 + sl
+            }
+        } else {
+            pos = gguf_skip_val(base, pos, vt)
+        }
+    }
+
+    // Parse tensor directory into temporary raw list, then resolve relative offsets after data_start!
+    let n_layers = ptr_r64(m, 24)
+    let g_tbl = ml_alloc(64)
+    let l_tbl = ml_alloc((n_layers + 2) * 192 + 64)
+    ptr_w64(m, 160, g_tbl)
+    ptr_w64(m, 168, l_tbl)
+
+    // Store raw relative offsets + 1 (so 0 means "missing tensor", e.g., bias in Llama!)
+    for ti in 0..n_tensors {
+        let nlen = ptr_r64(base, pos)
+        let nptr = base + pos + 8
+        pos += 8 + nlen
+        let nd = ptr_ru32(base, pos)
+        pos += 4 + nd * 8
+        let ttype = ptr_ru32(base, pos)
+        let toff  = ptr_r64(base, pos + 4)
+        pos += 12
+
+        // Check if starts with "blk."
+        if nlen > 6 && ptr_r8(nptr, 0) == 98 && ptr_r8(nptr, 1) == 108 && ptr_r8(nptr, 2) == 107 && ptr_r8(nptr, 3) == 46 {
+            let mut p2 = 4
+            let mut lid = 0
+            while p2 < nlen && ptr_r8(nptr, p2) >= 48 && ptr_r8(nptr, p2) <= 57 {
+                lid = lid * 10 + (ptr_r8(nptr, p2) - 48)
+                p2 += 1
+            }
+            if p2 < nlen && ptr_r8(nptr, p2) == 46 && lid < n_layers {
+                p2 += 1
+                let sh = gguf_fnv(nptr + p2, nlen - p2)
+                let mut slot = -1
+                if sh == 655434953       { slot = 0 }  // attn_norm.weight
+                else if sh == 3627936744 { slot = 1 }  // attn_q.weight
+                else if sh == 767013277  { slot = 2 }  // attn_q.bias
+                else if sh == 1625695082 { slot = 3 }  // attn_k.weight
+                else if sh == 2192124727 { slot = 4 }  // attn_k.bias
+                else if sh == 837882799  { slot = 5 }  // attn_v.weight
+                else if sh == 442896186  { slot = 6 }  // attn_v.bias
+                else if sh == 2131748912 { slot = 7 }  // attn_output.weight
+                else if sh == 158945326  { slot = 8 }  // ffn_norm.weight
+                else if sh == 3794812269 { slot = 9 }  // ffn_gate.weight
+                else if sh == 1187208092 { slot = 10 } // ffn_down.weight
+                else if sh == 4044574319 { slot = 11 } // ffn_up.weight
+                if slot >= 0 {
+                    let loff = lid * 192 + slot * 16
+                    ptr_w64(l_tbl, loff, toff + 1)
+                    ptr_w64(l_tbl, loff + 8, ttype)
+                }
+            }
+        } else {
+            let nh = gguf_fnv(nptr, nlen)
+            if nh == 558326375      { ptr_w64(g_tbl, 0, toff + 1)  ptr_w64(g_tbl, 8, ttype) }  // token_embd.weight
+            else if nh == 98914371  { ptr_w64(g_tbl, 16, toff + 1) ptr_w64(g_tbl, 24, ttype) } // output_norm.weight
+            else if nh == 254457990 { ptr_w64(g_tbl, 32, toff + 1) ptr_w64(g_tbl, 40, ttype) } // output.weight
+        }
+    }
+
+    // Compute aligned tensor data base address and convert all offsets -> direct mmap pointers!
+    let rem = pos % align
+    let data_base = base + pos + (if rem == 0 { 0 } else { align - rem })
+
+    for gi in 0..3 {
+        let v = ptr_r64(g_tbl, gi * 16)
+        if v > 0 { ptr_w64(g_tbl, gi * 16, data_base + (v - 1)) }
+    }
+    // Tied embeddings fallback if output.weight is omitted
+    if ptr_r64(g_tbl, 32) == 0 {
+        ptr_w64(g_tbl, 32, ptr_r64(g_tbl, 0))
+        ptr_w64(g_tbl, 40, ptr_r64(g_tbl, 8))
+    }
+    for l in 0..n_layers {
+        for s in 0..12 {
+            let loff = l * 192 + s * 16
+            let v = ptr_r64(l_tbl, loff)
+            if v > 0 { ptr_w64(l_tbl, loff, data_base + (v - 1)) }
+        }
+    }
+    return base
+}

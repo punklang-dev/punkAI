@@ -1,0 +1,562 @@
+// ============================================================================
+// ai/punkai_gguf.pnk — punkAI 2.0: Ultra-Optimized Native GGUF Chat Engine!
+// 100% Pure `punk` — ZERO C, ZERO libc, ZERO libm, ZERO libpthread, ZERO Python!
+// Features:
+//   - Native GGUF v3 zero-copy mmap loader (Qwen2.5 / Llama-3 architectures)
+//   - Hardware AVX2 + FMA + F16C 4-row parallel kernels (F32, F16, Q4_0, Q8_0, Q6_K)
+//   - Native Linux SYS_clone + SYS_futex persistent multi-core thread pool (--threads)
+//   - Full GPT-2 / Qwen2.5 byte-level BPE tokenizer (exact Spanish & UTF-8!)
+//   - ChatML multi-turn persistent KV-cache interactive chat + streaming output!
+//
+// Usage:
+//   ./punkai2 <model.gguf> [prompt|-i] [max_tokens] [threads] [temp_x100]
+// ============================================================================
+
+import "gguf.pnk"
+import "bpe_gguf.pnk"
+
+fn f64_frac(a: i64, b: i64) -> i64 {
+    return f64_div(f64_from_i64(a), f64_from_i64(b))
+}
+
+fn dequant_row(dst_f32: i64, src_ptr: i64, ttype: i64, n: i64) -> void {
+    if ttype == 0 {
+        for i in 0..n { ptr_w32(dst_f32, i * 4, ptr_ru32(src_ptr, i * 4)) }
+    } else if ttype == 1 {
+        ml_dequant_f16(dst_f32, src_ptr, n)
+    } else if ttype == 2 {
+        ml_dequant_q4_0(dst_f32, src_ptr, n)
+    } else if ttype == 8 {
+        ml_dequant_q8_0(dst_f32, src_ptr, n)
+    } else if ttype == 14 {
+        ml_dequant_q6_k(dst_f32, src_ptr, n)
+    }
+}
+
+fn row_bytes_for_type(ttype: i64, n: i64) -> i64 {
+    if ttype == 0 { return n * 4 }
+    if ttype == 1 { return n * 2 }
+    if ttype == 2 { return (n / 32) * 18 }
+    if ttype == 8 { return (n / 32) * 34 }
+    if ttype == 14 { return (n / 256) * 210 }
+    return n * 4
+}
+
+// Dispatch multi-core AVX2 matmul through SYS_clone thread pool!
+// Automatically selects pre-quantized x_act for Q4_0/Q8_0 or x_f32 for F32/F16/Q6_K!
+fn pool_matmul_t(pool: i64, out_f32: i64, x_f32: i64, x_act: i64, w_tbl_entry: i64, n_and_d: i64) -> void {
+    let w_ptr = ptr_r64(w_tbl_entry, 0)
+    let ttype = ptr_r64(w_tbl_entry, 8)
+    let n = n_and_d & 4294967295
+    let d = n_and_d >> 32
+    let x_use = if ttype == 2 || ttype == 8 { x_act } else { x_f32 }
+    ptr_w64(pool, 24, ttype)
+    ptr_w64(pool, 32, out_f32)
+    ptr_w64(pool, 40, x_use)
+    ptr_w64(pool, 48, w_ptr)
+    ptr_w64(pool, 56, n)
+    ptr_w64(pool, 64, d)
+    ml_pool_matmul(pool)
+}
+
+fn softmax_f32(x: i64, size: i64) -> void {
+    let mut max_v = ptr_rf32(x, 0)
+    for i in 1..size {
+        let v = ptr_rf32(x, i)
+        if f64_gt(v, max_v) == 1 { max_v = v }
+    }
+    let mut sum = f64_from_i64(0)
+    for i in 0..size {
+        let ev = f64_exp(f64_sub(ptr_rf32(x, i), max_v))
+        ptr_wf32(x, i, ev)
+        sum = f64_add(sum, ev)
+    }
+    for i in 0..size {
+        ptr_wf32(x, i, f64_div(ptr_rf32(x, i), sum))
+    }
+}
+
+// Allocate compact run state (fits easily in < 30 MB RAM for Qwen2.5-0.5B @ 2048 ctx!)
+fn alloc_state(m: i64) -> i64 {
+    let dim        = ptr_r64(m, 8)
+    let hidden_dim = ptr_r64(m, 16)
+    let n_layers   = ptr_r64(m, 24)
+    let n_heads    = ptr_r64(m, 32)
+    let n_kv_heads = ptr_r64(m, 40)
+    let vocab_size = ptr_r64(m, 48)
+    let ctx_len    = ptr_r64(m, 56)
+    let head_size  = dim / n_heads
+    let kv_dim     = n_kv_heads * head_size
+
+    let st = ml_alloc(128)
+    ptr_w64(st, 0,  ml_alloc(dim * 4 + 64))                        // x
+    ptr_w64(st, 8,  ml_alloc(dim * 4 + 64))                        // xb
+    ptr_w64(st, 16, ml_alloc(dim * 4 + 64))                        // xb2
+    ptr_w64(st, 24, ml_alloc(hidden_dim * 4 + 64))                 // hb
+    ptr_w64(st, 32, ml_alloc(hidden_dim * 4 + 64))                 // hb2
+    ptr_w64(st, 40, ml_alloc(dim * 4 + 64))                        // q
+    ptr_w64(st, 48, ml_alloc(n_layers * ctx_len * kv_dim * 4 + 64))// key_cache
+    ptr_w64(st, 56, ml_alloc(n_layers * ctx_len * kv_dim * 4 + 64))// val_cache
+    ptr_w64(st, 64, ml_alloc(n_heads * ctx_len * 4 + 64))          // att
+    ptr_w64(st, 72, ml_alloc(vocab_size * 4 + 64))                 // logits
+    let max_n = if hidden_dim > dim { hidden_dim } else { dim }
+    ptr_w64(st, 80, ml_alloc((max_n / 32) * 40 + 64))              // x_act_q8 (40B/32)
+
+    // Precompute RoPE inverse frequencies (head_size / 2 floats)
+    let half_hs = head_size / 2
+    let inv_freq = ml_alloc(half_hs * 4 + 64)
+    let one_f = f64_from_i64(1)
+    let rbase = ptr_r64(m, 64)
+    let hs_f  = f64_from_i64(head_size)
+    for k in 0..half_hs {
+        let exp_v = f64_div(f64_from_i64(k * 2), hs_f)
+        ptr_wf32(inv_freq, k, f64_div(one_f, f64_pow(rbase, exp_v)))
+    }
+    ptr_w64(st, 88, inv_freq)
+    ptr_w64(st, 96, ml_alloc(head_size * 4 + 64))                  // rope_cs [cos, sin]
+    return st
+}
+
+// Forward pass for one token at `pos`! If `need_logits == 0` (prompt prefill), skips the huge 151K classifier matmul!
+fn forward_gguf(m: i64, st: i64, pool: i64, token: i64, pos: i64, need_logits: i64) -> i64 {
+    let dim        = ptr_r64(m, 8)
+    let hidden_dim = ptr_r64(m, 16)
+    let n_layers   = ptr_r64(m, 24)
+    let n_heads    = ptr_r64(m, 32)
+    let n_kv_heads = ptr_r64(m, 40)
+    let vocab_size = ptr_r64(m, 48)
+    let ctx_len    = ptr_r64(m, 56)
+    let rms_eps    = ptr_r64(m, 72)
+    let is_neox    = ptr_r64(m, 80)
+    let g_tbl      = ptr_r64(m, 160)
+    let l_tbl      = ptr_r64(m, 168)
+
+    let head_size = dim / n_heads
+    let kv_dim    = n_kv_heads * head_size
+    let kv_mul    = n_heads / n_kv_heads
+    let half_hs   = head_size / 2
+
+    let x       = ptr_r64(st, 0)
+    let xb      = ptr_r64(st, 8)
+    let xb2     = ptr_r64(st, 16)
+    let hb      = ptr_r64(st, 24)
+    let hb2     = ptr_r64(st, 32)
+    let q       = ptr_r64(st, 40)
+    let k_cache = ptr_r64(st, 48)
+    let v_cache = ptr_r64(st, 56)
+    let att     = ptr_r64(st, 64)
+    let logits  = ptr_r64(st, 72)
+    let x_act   = ptr_r64(st, 80)
+    let inv_frq = ptr_r64(st, 88)
+    let rope_cs = ptr_r64(st, 96)
+
+    // 1. Dequantize token embedding row -> x[0..dim]
+    let emb_ptr  = ptr_r64(g_tbl, 0)
+    let emb_type = ptr_r64(g_tbl, 8)
+    let emb_rb   = row_bytes_for_type(emb_type, dim)
+    dequant_row(x, emb_ptr + token * emb_rb, emb_type, dim)
+
+    let one_f   = f64_from_i64(1)
+    let zero_f  = f64_from_i64(0)
+    let pos_f   = f64_from_i64(pos)
+    let inv_shs = f64_div(one_f, f64_sqrt(f64_from_i64(head_size)))
+
+    // Compute RoPE cos/sin ONCE for this token position
+    for k in 0..half_hs {
+        let ang = f64_mul(pos_f, ptr_rf32(inv_frq, k))
+        ptr_wf32(rope_cs, k, f64_cos(ang))
+        ptr_wf32(rope_cs, half_hs + k, f64_sin(ang))
+    }
+
+    let nd_dd = dim | (dim << 32)
+    let nd_dk = dim | (kv_dim << 32)
+    let nd_dh = dim | (hidden_dim << 32)
+    let nd_hd = hidden_dim | (dim << 32)
+
+    // 2. Transformer layers (0..n_layers-1)
+    for l in 0..n_layers {
+        let lb = l_tbl + l * 192
+
+        // 2a. Attention RMSNorm (exact eps!) + quantize activation ONCE for Q, K, V!
+        ml_rmsnorm_eps(xb, x, ptr_r64(lb, 0), dim, rms_eps)
+        ml_quant_act_q8(x_act, xb, dim)
+
+        let loff  = l * ctx_len * kv_dim
+        let k_cur = k_cache + (loff + pos * kv_dim) * 4
+        let v_cur = v_cache + (loff + pos * kv_dim) * 4
+
+        // 2b. Multi-core AVX2 Q, K, V projections + Qwen2 QKV biases!
+        pool_matmul_t(pool, q,     xb, x_act, lb + 16, nd_dd) // wq
+        pool_matmul_t(pool, k_cur, xb, x_act, lb + 48, nd_dk) // wk
+        pool_matmul_t(pool, v_cur, xb, x_act, lb + 80, nd_dk) // wv
+        let bq = ptr_r64(lb, 32)
+        let bk = ptr_r64(lb, 64)
+        let bv = ptr_r64(lb, 96)
+        if bq != 0 { ml_axpy_f32(q,     bq, one_f, dim) }
+        if bk != 0 { ml_axpy_f32(k_cur, bk, one_f, kv_dim) }
+        if bv != 0 { ml_axpy_f32(v_cur, bv, one_f, kv_dim) }
+
+        // 2c. RoPE (8-wide AVX2 NEOX split-half for Qwen2/Qwen2.5, interleaved for Llama!)
+        if is_neox == 1 {
+            ml_rope_neox(q, rope_cs, n_heads, head_size)
+            ml_rope_neox(k_cur, rope_cs, n_kv_heads, head_size)
+        } else {
+            let mut i = 0
+            while i < dim {
+                let pair = (i % head_size) / 2
+                let fcr = ptr_rf32(rope_cs, pair)
+                let fci = ptr_rf32(rope_cs, half_hs + pair)
+                let q0 = ptr_rf32(q, i)  let q1 = ptr_rf32(q, i + 1)
+                ptr_wf32(q, i,     f64_sub(f64_mul(q0, fcr), f64_mul(q1, fci)))
+                ptr_wf32(q, i + 1, f64_add(f64_mul(q0, fci), f64_mul(q1, fcr)))
+                if i < kv_dim {
+                    let k0 = ptr_rf32(k_cur, i)  let k1 = ptr_rf32(k_cur, i + 1)
+                    ptr_wf32(k_cur, i,     f64_sub(f64_mul(k0, fcr), f64_mul(k1, fci)))
+                    ptr_wf32(k_cur, i + 1, f64_add(f64_mul(k0, fci), f64_mul(k1, fcr)))
+                }
+                i += 2
+            }
+        }
+
+        // 2d. Grouped-Query Attention (GQA) — Register-resident AVX2 Q*K + fast-exp Softmax + att*V!
+        let gqa_pack = (pos + 1) | (head_size << 20) | (kv_dim << 36)
+        let k_layer  = k_cache + loff * 4
+        let v_layer  = v_cache + loff * 4
+        for h in 0..n_heads {
+            let q_h = q + h * head_size * 4
+            let att_h = att + h * ctx_len * 4
+            let kh_off = (h / kv_mul) * head_size * 4
+            let xb_h = xb + h * head_size * 4
+            ml_gqa_head(xb_h, q_h, k_layer + kh_off, v_layer + kh_off, att_h, gqa_pack)
+        }
+
+        // 2e. Attention output projection + residual
+        ml_quant_act_q8(x_act, xb, dim)
+        pool_matmul_t(pool, xb2, xb, x_act, lb + 112, nd_dd) // wo
+        ml_axpy_f32(x, xb2, one_f, dim)
+
+        // 2f. FFN RMSNorm + 8-wide AVX2 SwiGLU FFN (multi-core AVX2!)
+        ml_rmsnorm_eps(xb, x, ptr_r64(lb, 128), dim, rms_eps)
+        ml_quant_act_q8(x_act, xb, dim)
+        pool_matmul_t(pool, hb,  xb, x_act, lb + 144, nd_dh) // w1 (gate)
+        pool_matmul_t(pool, hb2, xb, x_act, lb + 176, nd_dh) // w3 (up)
+
+        ml_swiglu_f32(hb, hb2, hidden_dim)
+
+        ml_quant_act_q8(x_act, hb, hidden_dim)
+        pool_matmul_t(pool, xb, hb, x_act, lb + 160, nd_hd) // w2 (down)
+        ml_axpy_f32(x, xb, one_f, dim)
+    }
+
+    if need_logits == 0 { return logits }
+
+    // 3. Final RMSNorm + Multi-core 151,936-row Classifier Projection!
+    ml_rmsnorm_eps(x, x, ptr_r64(g_tbl, 16), dim, rms_eps)
+    ml_quant_act_q8(x_act, x, dim)
+    pool_matmul_t(pool, logits, x, x_act, g_tbl + 32, dim | (vocab_size << 32))
+    return logits
+}
+
+// --- SAMPLING: Greedy + Top-K(40) Temperature + Repetition Penalty ----------
+
+fn rng_f64(rng: i64) -> i64 {
+    let mut s = ptr_r64(rng, 0)
+    s = s ^ ((s >> 12) & 4503599627370495)
+    s = s ^ (s << 25)
+    s = s ^ ((s >> 27) & 137438953471)
+    ptr_w64(rng, 0, s)
+    let r = (s * 2685821657736338717) & 2147483647
+    return f64_div(f64_from_i64(r), f64_from_i64(2147483648))
+}
+
+// Repetition penalty (1.12 on deduplicated last 64 tokens — prevents greedy/low-temp loops!)
+fn apply_rep_penalty(logits: i64, recent: i64, n_rec: i64) -> void {
+    let pen = f64_frac(112, 100)
+    let zero = f64_from_i64(0)
+    for i in 0..n_rec {
+        let tid = ptr_r64(recent, i * 8)
+        let mut dup = 0
+        for j in 0..i {
+            if ptr_r64(recent, j * 8) == tid { dup = 1  break }
+        }
+        if dup == 0 {
+            let v = ptr_rf32(logits, tid)
+            if f64_gt(v, zero) == 1 {
+                ptr_wf32(logits, tid, f64_div(v, pen))
+            } else {
+                ptr_wf32(logits, tid, f64_mul(v, pen))
+            }
+        }
+    }
+}
+
+fn sample_topk(logits: i64, vocab_size: i64, temp_x100: i64, rng: i64, top_ids: i64, top_vals: i64) -> i64 {
+    if temp_x100 <= 0 {
+        let mut bi = 0
+        let mut bv = ptr_rf32(logits, 0)
+        for i in 1..vocab_size {
+            let v = ptr_rf32(logits, i)
+            if f64_gt(v, bv) == 1 { bv = v  bi = i }
+        }
+        return bi
+    }
+
+    // Fast O(V) top-32 selection (avoids sorting 151,936 logits!)
+    let K = 32
+    let neg_inf = f64_from_i64(-1000000000)
+    for k in 0..K {
+        ptr_w64(top_ids, k * 8, 0)
+        ptr_wf32(top_vals, k, neg_inf)
+    }
+    let mut min_k = 0
+    let mut min_v = neg_inf
+    for i in 0..vocab_size {
+        let v = ptr_rf32(logits, i)
+        if f64_gt(v, min_v) == 1 {
+            ptr_w64(top_ids, min_k * 8, i)
+            ptr_wf32(top_vals, min_k, v)
+            // Find new minimum in top-32
+            min_k = 0
+            min_v = ptr_rf32(top_vals, 0)
+            for j in 1..K {
+                let tv = ptr_rf32(top_vals, j)
+                if f64_lt(tv, min_v) == 1 { min_v = tv  min_k = j }
+            }
+        }
+    }
+
+    let inv_t = f64_frac(100, temp_x100)
+    for k in 0..K {
+        ptr_wf32(top_vals, k, f64_mul(ptr_rf32(top_vals, k), inv_t))
+    }
+    softmax_f32(top_vals, K)
+    let coin = rng_f64(rng)
+    let mut cdf = f64_from_i64(0)
+    for k in 0..K {
+        cdf = f64_add(cdf, ptr_rf32(top_vals, k))
+        if f64_gt(cdf, coin) == 1 { return ptr_r64(top_ids, k * 8) }
+    }
+    return ptr_r64(top_ids, 0)
+}
+
+fn parse_int(v: &VecI64) -> i64 {
+    let n = vec_len(v)
+    let mut res = 0
+    for i in 0..n {
+        let c = vec_get(v, i)
+        if c >= 48 && c <= 57 { res = res * 10 + (c - 48) }
+    }
+    return res
+}
+
+fn push_bytes_to_ptr(dst: i64, s: &VecI64) -> i64 {
+    let n = vec_len(s)
+    for i in 0..n { ptr_w8(dst, i, vec_get(s, i)) }
+    return n
+}
+
+// Read one exact line from stdin (works cleanly both on interactive TTY and piped scripts!)
+fn read_line_stdin(dst: i64, max_len: i64) -> i64 {
+    let mut n = 0
+    while n < max_len {
+        let got = ml_read_buf(0, dst + n, 1)
+        if got <= 0 {
+            if n == 0 { return -1 }
+            break
+        }
+        let c = ptr_r8(dst, n)
+        if c == 10 { break }
+        if c != 13 { n += 1 }
+    }
+    return n
+}
+
+// Run one ChatML turn using persistent KV-cache starting at `pos0`, returning new `pos`!
+fn run_chat_turn(ctx: i64, user_ptr: i64, user_len: i64, pos0: i64, max_gen: i64) -> i64 {
+    let m        = ptr_r64(ctx, 0)
+    let st       = ptr_r64(ctx, 8)
+    let bpe      = ptr_r64(ctx, 16)
+    let pool     = ptr_r64(ctx, 24)
+    let rng      = ptr_r64(ctx, 32)
+    let temp     = ptr_r64(ctx, 40)
+    let top_ids  = ptr_r64(ctx, 48)
+    let top_vals = ptr_r64(ctx, 56)
+    let tbuf     = ptr_r64(ctx, 64)
+
+    let ctx_len    = ptr_r64(m, 56)
+    let vocab_size = ptr_r64(m, 48)
+    let eos_id     = ptr_r64(m, 88)
+    let im_start   = ptr_r64(m, 104)
+    let im_end     = ptr_r64(m, 112)
+
+    let sbuf = ml_alloc(512)
+    let mut nt = 0
+
+    // If first turn, prepend concise system prompt in ChatML!
+    if pos0 == 0 {
+        ptr_w64(tbuf, nt * 8, im_start)  nt += 1
+        let sys = bytes("system\nEres punkAI, un asistente claro, preciso y util.")
+        let sl = push_bytes_to_ptr(sbuf, &sys)
+        nt = bpe_encode(bpe, sbuf, sl, tbuf, nt)
+        ptr_w64(tbuf, nt * 8, im_end)  nt += 1
+        let nl_s = bytes("\n")
+        let nl_l = push_bytes_to_ptr(sbuf, &nl_s)
+        nt = bpe_encode(bpe, sbuf, nl_l, tbuf, nt)
+    }
+
+    // <|im_start|>user\n{user}<|im_end|>\n<|im_start|>assistant\n
+    ptr_w64(tbuf, nt * 8, im_start)  nt += 1
+    let u_hdr = bytes("user\n")
+    let ul = push_bytes_to_ptr(sbuf, &u_hdr)
+    nt = bpe_encode(bpe, sbuf, ul, tbuf, nt)
+    nt = bpe_encode(bpe, user_ptr, user_len, tbuf, nt)
+    ptr_w64(tbuf, nt * 8, im_end)  nt += 1
+    let a_hdr = bytes("\n")
+    let al = push_bytes_to_ptr(sbuf, &a_hdr)
+    nt = bpe_encode(bpe, sbuf, al, tbuf, nt)
+    ptr_w64(tbuf, nt * 8, im_start)  nt += 1
+    let a2 = bytes("assistant\n")
+    let al2 = push_bytes_to_ptr(sbuf, &a2)
+    nt = bpe_encode(bpe, sbuf, al2, tbuf, nt)
+
+    // 1. Prompt prefill (skip expensive 151K logits on all prompt tokens except the very last!)
+    let t_pf0 = ml_time_us()
+    let mut pos = pos0
+    let mut logits = 0
+    for i in 0..nt {
+        if pos >= ctx_len - 2 { break }
+        let need_l = if i == nt - 1 { 1 } else { 0 }
+        logits = forward_gguf(m, st, pool, ptr_r64(tbuf, i * 8), pos, need_l)
+        pos += 1
+    }
+    let pf_ms = (ml_time_us() - t_pf0) / 1000
+
+    // 2. Autoregressive streaming decode with deduplicated 64-token repetition penalty
+    let recent = ptr_r64(ctx, 72)
+    let mut rec_n = 0
+    let mut rec_pos = 0
+    let t_gen0 = ml_time_us()
+    let mut gen = 0
+    while gen < max_gen && pos < ctx_len - 2 {
+        if rec_n > 0 { apply_rep_penalty(logits, recent, rec_n) }
+        let next = sample_topk(logits, vocab_size, temp, rng, top_ids, top_vals)
+        if next == eos_id || next == im_end {
+            // Feed <|im_end|>\n into KV-cache so next turn stays clean!
+            let _l1 = forward_gguf(m, st, pool, im_end, pos, 0)
+            pos += 1
+            break
+        }
+        ptr_w64(recent, rec_pos * 8, next)
+        rec_pos = (rec_pos + 1) & 63
+        if rec_n < 64 { rec_n += 1 }
+        bpe_emit(bpe, next)
+        gen += 1
+        logits = forward_gguf(m, st, pool, next, pos, 1)
+        pos += 1
+    }
+
+    let dt_us = ml_time_us() - t_gen0
+    ptr_w8(sbuf, 0, 10)
+    ml_write_buf(1, sbuf, 1)
+    if gen > 0 && dt_us > 0 {
+        let tps_x10 = (gen * 10000000) / dt_us
+        println("[punkAI 2.0] prefill {} toks ({} ms) | decode {} toks in {} ms ({}.{} tok/s)",
+            nt, pf_ms, gen, dt_us / 1000, tps_x10 / 10, tps_x10 % 10)
+    }
+    return pos
+}
+
+fn main() -> i64 {
+    let ac = argc()
+    if ac < 2 {
+        println("punkAI 2.0 — Native GGUF Q4_0/Q8_0/Q6_K Multi-Core LLM Engine (100% pure punk, 0 libc!)")
+        println("Usage: punkai2 <model.gguf> [prompt|-i] [max_tokens=160] [threads=4] [temp_x100=60]")
+        return 1
+    }
+
+    let mut mpath = vec_new()
+    argv_read(1, &mut mpath)
+
+    let mut max_tokens = 160
+    let mut n_threads = 4
+    let mut temp_x100 = 60
+    let mut interactive = 0
+    let pbuf = ml_alloc(4096)
+    let mut plen = 0
+
+    if ac >= 3 {
+        let mut a2 = vec_new()
+        argv_read(2, &mut a2)
+        if vec_len(&a2) == 2 && vec_get(&a2, 0) == 45 && vec_get(&a2, 1) == 105 {
+            interactive = 1
+        } else {
+            plen = vec_len(&a2)
+            if plen > 4000 { plen = 4000 }
+            for i in 0..plen { ptr_w8(pbuf, i, vec_get(&a2, i)) }
+        }
+    } else {
+        interactive = 1
+    }
+    if ac >= 4 { let mut a3 = vec_new() argv_read(3, &mut a3) max_tokens = parse_int(&a3) }
+    if ac >= 5 { let mut a4 = vec_new() argv_read(4, &mut a4) n_threads = parse_int(&a4) }
+    if ac >= 6 { let mut a5 = vec_new() argv_read(5, &mut a5) temp_x100 = parse_int(&a5) }
+    if n_threads < 1 { n_threads = 1 }
+    if n_threads > 12 { n_threads = 12 }
+
+    let t0 = ml_time_us()
+    let m = ml_alloc(256)
+    if gguf_load(&mpath, m, 2048) == 0 {
+        println("error: failed to load GGUF model")
+        return 2
+    }
+    let bpe = bpe_init(m)
+    let st = alloc_state(m)
+    let pool = ml_alloc(4096)
+    let _nt = ml_pool_init(pool, n_threads)
+    let load_ms = (ml_time_us() - t0) / 1000
+
+    println("[punkAI 2.0] GGUF ready in {} ms | layers={} dim={} hidden={} heads={}/{} vocab={} threads={}",
+        load_ms, ptr_r64(m, 24), ptr_r64(m, 8), ptr_r64(m, 16),
+        ptr_r64(m, 32), ptr_r64(m, 40), ptr_r64(m, 48), n_threads)
+
+    let rng = ml_alloc(16)
+    let mut seed = ml_time_us()
+    if seed == 0 { seed = 42 }
+    ptr_w64(rng, 0, seed)
+
+    let ctx = ml_alloc(128)
+    ptr_w64(ctx, 0, m)
+    ptr_w64(ctx, 8, st)
+    ptr_w64(ctx, 16, bpe)
+    ptr_w64(ctx, 24, pool)
+    ptr_w64(ctx, 32, rng)
+    ptr_w64(ctx, 40, temp_x100)
+    ptr_w64(ctx, 48, ml_alloc(64 * 8))
+    ptr_w64(ctx, 56, ml_alloc(64 * 4))
+    ptr_w64(ctx, 64, ml_alloc(4096 * 8))
+    ptr_w64(ctx, 72, ml_alloc(64 * 8)) // recent ring buffer for repetition penalty
+
+    if interactive == 1 {
+        println("[punkAI 2.0] Chat interactivo (/reset reinicia contexto, linea vacia para salir):")
+        let pfx = ml_alloc(16)
+        ptr_w8(pfx, 0, 10) ptr_w8(pfx, 1, 84) ptr_w8(pfx, 2, 117) ptr_w8(pfx, 3, 62) ptr_w8(pfx, 4, 32) // "\nTu> "
+        let mut pos = 0
+        while true {
+            ml_write_buf(1, pfx, 5)
+            let n = read_line_stdin(pbuf, 2048)
+            if n <= 0 { break }
+            // Check /reset command
+            if n == 6 && ptr_r8(pbuf, 0) == 47 && ptr_r8(pbuf, 1) == 114 && ptr_r8(pbuf, 2) == 101 && ptr_r8(pbuf, 3) == 115 && ptr_r8(pbuf, 4) == 101 && ptr_r8(pbuf, 5) == 116 {
+                pos = 0
+                println("[punkAI 2.0] Contexto reiniciado.")
+                continue
+            }
+            pos = run_chat_turn(ctx, pbuf, n, pos, max_tokens)
+        }
+    } else {
+        let _p = run_chat_turn(ctx, pbuf, plen, 0, max_tokens)
+    }
+
+    ml_pool_shutdown(pool)
+    return 0
+}
