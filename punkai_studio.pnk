@@ -1,0 +1,1544 @@
+// ============================================================================
+// ai/punkai_studio.pnk — punkAI Studio 3.0 (100.000% PURE PUNK NATIVE X11 IDE)
+// Claude / Antigravity-style AI Desktop Environment:
+//   - Direct Linux X11 Unix socket + MIT-MAGIC-COOKIE-1 (0 libX11, 0 GTK, 0 libc!)
+//   - 8-bit Anti-Aliased Spanish Typography (STUDIOFONT.DAT, 0 FreeType!)
+//   - Persistent Warm GGUF Multi-Core AVX2 LLM Engine (Dolphin 3.0 3B Libre / Qwen2.5)
+//   - Native TLS 1.3 Integrated Web Browser (0 curl, 0 OpenSSL, 0 Chromium!)
+//   - Real Project File Explorer, Live Code Editor (.pnk run), & Project Terminal
+//   - 0.0% Idle CPU via SYS_poll (ml_poll2) + 60 FPS Live Token Streaming!
+//
+// Build: cd ai && ../punk punkai_studio.pnk punkai_studio
+// Run:   ./run_studio.sh
+// ============================================================================
+
+import "net_tls.pnk"
+import "studio_gfx.pnk"
+import "studio_web.pnk"
+import "studio_agent.pnk"
+
+// ---- Raw X11 wire helpers ----
+fn xw_u16(fd: i64, v: i64) -> void {
+    sys_write_byte(fd, v & 255)
+    sys_write_byte(fd, (v >> 8) & 255)
+}
+
+fn xw_u32(fd: i64, v: i64) -> void {
+    sys_write_byte(fd, v & 255)
+    sys_write_byte(fd, (v >> 8) & 255)
+    sys_write_byte(fd, (v >> 16) & 255)
+    sys_write_byte(fd, (v >> 24) & 255)
+}
+
+fn xr_u16_le(v: &VecI64, off: i64) -> i64 {
+    return vec_get(v, off) | (vec_get(v, off + 1) << 8)
+}
+
+fn xr_u32_le(v: &VecI64, off: i64) -> i64 {
+    return vec_get(v, off) | (vec_get(v, off + 1) << 8) | (vec_get(v, off + 2) << 16) | (vec_get(v, off + 3) << 24)
+}
+
+fn xr_u16_be(v: &VecI64, off: i64) -> i64 {
+    return (vec_get(v, off) << 8) | vec_get(v, off + 1)
+}
+
+fn x_copy_area(fd: i64, src: i64, dst: i64, gc: i64, w: i64, h: i64) -> void {
+    sys_write_byte(fd, 62)
+    sys_write_byte(fd, 0)
+    xw_u16(fd, 7)
+    xw_u32(fd, src)
+    xw_u32(fd, dst)
+    xw_u32(fd, gc)
+    xw_u16(fd, 0)
+    xw_u16(fd, 0)
+    xw_u16(fd, 0)
+    xw_u16(fd, 0)
+    xw_u16(fd, w)
+    xw_u16(fd, h)
+}
+
+fn x_create_pixmap(fd: i64, depth: i64, pix: i64, win: i64, w: i64, h: i64) -> void {
+    sys_write_byte(fd, 53)
+    sys_write_byte(fd, depth)
+    xw_u16(fd, 4)
+    xw_u32(fd, pix)
+    xw_u32(fd, win)
+    xw_u16(fd, w)
+    xw_u16(fd, h)
+}
+
+fn x_free_pixmap(fd: i64, pix: i64) -> void {
+    sys_write_byte(fd, 54)
+    sys_write_byte(fd, 0)
+    xw_u16(fd, 2)
+    xw_u32(fd, pix)
+}
+
+// ---- Evdev X11 Keycode -> Unicode codepoint (US layout + AltGr Spanish accents!) ----
+fn ui_keycode_to_cp(kc: i64, state: i64) -> i64 {
+    let shift = state & 1
+    let alt = if (state & 8) != 0 || (state & 128) != 0 { 1 } else { 0 }
+    if kc == 9 { return 27 }   // Esc
+    if kc == 22 { return 8 }   // Backspace
+    if kc == 23 { return 9 }   // Tab
+    if kc == 36 || kc == 104 { return 13 } // Enter
+    if kc == 65 { return 32 }  // Space
+    if kc == 111 { return 1001 } // Up
+    if kc == 116 { return 1002 } // Down
+    if kc == 112 { return 1003 } // PgUp
+    if kc == 117 { return 1004 } // PgDn
+    if kc == 113 { return 1005 } // Left
+    if kc == 114 { return 1006 } // Right
+
+    // AltGr Spanish quick keys: a/e/i/o/u/n/1/?
+    if alt == 1 {
+        if kc == 38 { if shift == 1 { return 193 } return 225 }
+        if kc == 26 { if shift == 1 { return 201 } return 233 }
+        if kc == 31 { if shift == 1 { return 205 } return 237 }
+        if kc == 32 { if shift == 1 { return 211 } return 243 }
+        if kc == 30 { if shift == 1 { return 218 } return 250 }
+        if kc == 57 { if shift == 1 { return 209 } return 241 }
+        if kc == 61 { return 191 }
+        if kc == 10 { return 161 }
+    }
+
+    // Number row 1..0
+    if kc == 10 { if shift == 1 { return 33 } return 49 }
+    if kc == 11 { if shift == 1 { return 64 } return 50 }
+    if kc == 12 { if shift == 1 { return 35 } return 51 }
+    if kc == 13 { if shift == 1 { return 36 } return 52 }
+    if kc == 14 { if shift == 1 { return 37 } return 53 }
+    if kc == 15 { if shift == 1 { return 94 } return 54 }
+    if kc == 16 { if shift == 1 { return 38 } return 55 }
+    if kc == 17 { if shift == 1 { return 42 } return 56 }
+    if kc == 18 { if shift == 1 { return 40 } return 57 }
+    if kc == 19 { if shift == 1 { return 41 } return 48 }
+    if kc == 20 { if shift == 1 { return 95 } return 45 }
+    if kc == 21 { if shift == 1 { return 43 } return 61 }
+
+    // QWERTY row
+    if kc == 24 { if shift == 1 { return 81 } return 113 }
+    if kc == 25 { if shift == 1 { return 87 } return 119 }
+    if kc == 26 { if shift == 1 { return 69 } return 101 }
+    if kc == 27 { if shift == 1 { return 82 } return 114 }
+    if kc == 28 { if shift == 1 { return 84 } return 116 }
+    if kc == 29 { if shift == 1 { return 89 } return 121 }
+    if kc == 30 { if shift == 1 { return 85 } return 117 }
+    if kc == 31 { if shift == 1 { return 73 } return 105 }
+    if kc == 32 { if shift == 1 { return 79 } return 111 }
+    if kc == 33 { if shift == 1 { return 80 } return 112 }
+    if kc == 34 { if shift == 1 { return 123 } return 91 }
+    if kc == 35 { if shift == 1 { return 125 } return 93 }
+
+    // ASDF row
+    if kc == 38 { if shift == 1 { return 65 } return 97 }
+    if kc == 39 { if shift == 1 { return 83 } return 115 }
+    if kc == 40 { if shift == 1 { return 68 } return 100 }
+    if kc == 41 { if shift == 1 { return 70 } return 102 }
+    if kc == 42 { if shift == 1 { return 71 } return 103 }
+    if kc == 43 { if shift == 1 { return 72 } return 104 }
+    if kc == 44 { if shift == 1 { return 74 } return 106 }
+    if kc == 45 { if shift == 1 { return 75 } return 107 }
+    if kc == 46 { if shift == 1 { return 76 } return 108 }
+    if kc == 47 { if shift == 1 { return 58 } return 59 }
+    if kc == 48 { if shift == 1 { return 34 } return 39 }
+    if kc == 49 { if shift == 1 { return 126 } return 96 }
+    if kc == 51 { if shift == 1 { return 124 } return 92 }
+
+    // ZXCV row
+    if kc == 52 { if shift == 1 { return 90 } return 122 }
+    if kc == 53 { if shift == 1 { return 88 } return 120 }
+    if kc == 54 { if shift == 1 { return 67 } return 99 }
+    if kc == 55 { if shift == 1 { return 86 } return 118 }
+    if kc == 56 { if shift == 1 { return 66 } return 98 }
+    if kc == 57 { if shift == 1 { return 78 } return 110 }
+    if kc == 58 { if shift == 1 { return 77 } return 109 }
+    if kc == 59 { if shift == 1 { return 60 } return 44 }
+    if kc == 60 { if shift == 1 { return 62 } return 46 }
+    if kc == 61 { if shift == 1 { return 63 } return 47 }
+    return 0
+}
+
+// Pop one UTF-8 character cleanly from VecI64 on Backspace
+fn ui_utf8_backspace(v: &mut VecI64) -> void {
+    let n = vec_len(v)
+    if n <= 0 { return }
+    let mut b = vec_pop(v)
+    while vec_len(v) > 0 && (b & 192) == 128 {
+        b = vec_pop(v)
+    }
+}
+
+// Compute dynamic 3-pane layout widths
+fn ui_sb_w(win_w: i64) -> i64 { return 248 }
+fn ui_rp_w(win_w: i64) -> i64 {
+    if win_w >= 1320 { return 468 }
+    if win_w >= 1120 { return 410 }
+    return 350
+}
+
+// ============================================================================
+// UI RENDERER — Claude / Antigravity Obsidian Dark Aesthetic (100% Native punk)
+// ============================================================================
+fn ui_draw_toggle(gfx: i64, x: i64, y: i64, on: i64) -> void {
+    let bg = if on == 1 { gfx_rgb(16, 185, 129) } else { gfx_rgb(39, 48, 66) }
+    gfx_rrect(gfx, x, y, 32, 16, bg)
+    let kx = if on == 1 { x + 23 } else { x + 9 }
+    gfx_dot(gfx, kx, y + 8, 5, gfx_rgb(248, 250, 252))
+}
+
+fn ui_render_header(gfx: i64, st: i64) -> void {
+    let w = ptr_r64(gfx, 8)
+    gfx_unclip(gfx)
+    gfx_rect(gfx, 0, 0, w, 48, gfx_rgb(12, 16, 24))
+    gfx_rect(gfx, 0, 47, w, 1, gfx_rgb(30, 38, 54))
+
+    // Brand emblem (coral rounded square + bold 'p')
+    gfx_rrect(gfx, 14, 10, 28, 28, gfx_rgb(224, 122, 95))
+    let lp = bytes("p")
+    let _p = gfx_draw_str(gfx, 23, 14, &lp, gfx_cf(gfx_rgb(255, 255, 255), 1))
+
+    // Title + 3.0 + 0-libc badge
+    let t1 = bytes("punkAI Studio")
+    let x1 = gfx_draw_str(gfx, 52, 15, &t1, gfx_cf(gfx_rgb(248, 250, 252), 1))
+    let t2 = bytes("3.0")
+    let x2 = gfx_draw_str(gfx, x1 + 6, 15, &t2, gfx_cf(gfx_rgb(224, 122, 95), 1))
+
+    gfx_rrect(gfx, x2 + 12, 13, 158, 22, gfx_rgb(22, 29, 43))
+    gfx_border(gfx, x2 + 12, 13, 158, 22, gfx_rgb(38, 49, 71))
+    let b1 = bytes("100% punk · 0 libc")
+    let _b = gfx_draw_str(gfx, x2 + 21, 16, &b1, gfx_cf(gfx_rgb(148, 163, 184), 3))
+
+    // Live Engine Status Pill
+    let sx = x2 + 180
+    let astate = ptr_r64(st, 24)
+    let dot_c = if astate == 1 { gfx_rgb(16, 185, 129) }
+                else if astate == 2 { gfx_rgb(224, 122, 95) }
+                else if astate == 3 { gfx_rgb(239, 68, 68) }
+                else { gfx_rgb(245, 158, 11) }
+    gfx_rrect(gfx, sx, 11, 244, 26, gfx_rgb(18, 24, 36))
+    gfx_border(gfx, sx, 11, 244, 26, gfx_rgb(33, 43, 64))
+    gfx_dot(gfx, sx + 14, 24, 4, dot_c)
+    let sl = ptr_r64(st, 424)
+    if sl > 0 {
+        let _s = gfx_draw_buf_ellip(gfx, sx + 26, 15, ptr_r64(st, 416), sl | (208 << 20), gfx_cf(gfx_rgb(226, 232, 240), 0))
+    }
+
+    // Right-side Live Telemetry Pill (tok/s · ctx)
+    let tps10 = ptr_r64(st, 88)
+    let cpos = ptr_r64(st, 96)
+    let cmax = ptr_r64(st, 104)
+    let tx = w - 376
+    if tx > sx + 252 {
+        gfx_rrect(gfx, tx, 11, 230, 26, gfx_rgb(16, 22, 34))
+        gfx_border(gfx, tx, 11, 230, 26, gfx_rgb(31, 41, 61))
+        let mut cx = tx + 12
+        if tps10 > 0 {
+            cx = gfx_draw_int(gfx, cx, 16, tps10 / 10, gfx_cf(gfx_rgb(125, 211, 252), 3))
+            let dot = bytes(".")
+            cx = gfx_draw_str(gfx, cx, 16, &dot, gfx_cf(gfx_rgb(125, 211, 252), 3))
+            cx = gfx_draw_int(gfx, cx, 16, tps10 % 10, gfx_cf(gfx_rgb(125, 211, 252), 3))
+            let u = bytes(" tok/s · ")
+            cx = gfx_draw_str(gfx, cx, 16, &u, gfx_cf(gfx_rgb(100, 116, 139), 3))
+        } else {
+            let u = bytes("AVX2 · ")
+            cx = gfx_draw_str(gfx, cx, 16, &u, gfx_cf(gfx_rgb(125, 211, 252), 3))
+        }
+        let cp = bytes("ctx ")
+        cx = gfx_draw_str(gfx, cx, 16, &cp, gfx_cf(gfx_rgb(100, 116, 139), 3))
+        cx = gfx_draw_int(gfx, cx, 16, cpos, gfx_cf(gfx_rgb(203, 213, 225), 3))
+        let sls = bytes("/")
+        cx = gfx_draw_str(gfx, cx, 16, &sls, gfx_cf(gfx_rgb(100, 116, 139), 3))
+        let _c = gfx_draw_int(gfx, cx, 16, cmax, gfx_cf(gfx_rgb(100, 116, 139), 3))
+    }
+
+    // "+ Nuevo Chat" button (w - 134 .. w - 14, y 10..38)
+    gfx_rrect(gfx, w - 134, 10, 120, 28, gfx_rgb(26, 35, 52))
+    gfx_border(gfx, w - 134, 10, 120, 28, gfx_rgb(49, 64, 94))
+    let nb = bytes("+ Nuevo Chat")
+    let _n = gfx_draw_str(gfx, w - 120, 15, &nb, gfx_cf(gfx_rgb(241, 245, 249), 1))
+}
+
+fn ui_render_sidebar(gfx: i64, st: i64) -> void {
+    let w = ptr_r64(gfx, 8)
+    let h = ptr_r64(gfx, 16)
+    let sbw = ui_sb_w(w)
+    gfx_clip(gfx, 0, 48, sbw, h)
+    gfx_rect(gfx, 0, 48, sbw, h - 48, gfx_rgb(15, 20, 31))
+    gfx_rect(gfx, sbw - 1, 48, 1, h - 48, gfx_rgb(30, 38, 54))
+
+    // --- Section 1: PROYECTO + Live File Explorer ---
+    let sec1 = bytes("PROYECTO")
+    let _s1 = gfx_draw_str(gfx, 14, 58, &sec1, gfx_cf(gfx_rgb(100, 116, 139), 1))
+    // [..] parent button (x 204..234, y 54..74)
+    gfx_rrect(gfx, 204, 54, 30, 20, gfx_rgb(24, 32, 48))
+    gfx_border(gfx, 204, 54, 30, 20, gfx_rgb(44, 57, 82))
+    let up = bytes("..")
+    let _u = gfx_draw_str(gfx, 213, 56, &up, gfx_cf(gfx_rgb(203, 213, 225), 3))
+
+    // Show basename of cwd cleanly
+    let cb = ptr_r64(st, 352)
+    let cl = ptr_r64(st, 360)
+    let mut bstart = cl
+    while bstart > 0 && ptr_r8(cb, bstart - 1) != 47 { bstart -= 1 }
+    if bstart == cl && cl > 1 { bstart = 0 }
+    let blen = cl - bstart
+    let _cw = gfx_draw_buf_ellip(gfx, 14, 80, cb + bstart, blen | (220 << 20), gfx_cf(gfx_rgb(226, 232, 240), 1))
+
+    let file_y0 = 104
+    let file_y1 = h - 344
+    gfx_clip(gfx, 6, file_y0, sbw - 6, file_y1)
+    let cnt = ptr_r64(st, 344)
+    let ents = ptr_r64(st, 336)
+    let dbuf = ptr_r64(st, 320)
+    let fscr = ptr_r64(st, 224)
+    let sel = ptr_r64(st, 232)
+    let mut i = 0
+    while i < cnt {
+        let ry = file_y0 + i * 24 - fscr
+        if ry + 24 > file_y0 && ry < file_y1 {
+            let is_dir = ptr_r64(ents, i * 24)
+            let off = ptr_r64(ents, i * 24 + 8)
+            let elen = ptr_r64(ents, i * 24 + 16)
+            if i == sel {
+                gfx_rrect(gfx, 8, ry + 1, sbw - 18, 22, gfx_rgb(28, 39, 60))
+                gfx_rect(gfx, 8, ry + 4, 2, 16, gfx_rgb(224, 122, 95))
+            }
+            if is_dir == 1 {
+                let ic = bytes("▸")
+                let _ic = gfx_draw_str(gfx, 16, ry + 4, &ic, gfx_cf(gfx_rgb(245, 158, 11), 0))
+                let _nm = gfx_draw_buf_ellip(gfx, 32, ry + 4, dbuf + off, elen | (198 << 20), gfx_cf(gfx_rgb(226, 232, 240), 0))
+            } else {
+                // Highlight .pnk files with coral dot
+                let mut is_pnk = 0
+                if elen >= 4 && ptr_r8(dbuf, off + elen - 4) == 46 && ptr_r8(dbuf, off + elen - 3) == 112 && ptr_r8(dbuf, off + elen - 2) == 110 && ptr_r8(dbuf, off + elen - 1) == 107 {
+                    is_pnk = 1
+                }
+                let dc = if is_pnk == 1 { gfx_rgb(224, 122, 95) } else { gfx_rgb(100, 116, 139) }
+                gfx_dot(gfx, 21, ry + 12, 2, dc)
+                let tc = if is_pnk == 1 { gfx_rgb(241, 245, 249) } else { gfx_rgb(148, 163, 184) }
+                let _nm = gfx_draw_buf_ellip(gfx, 32, ry + 4, dbuf + off, elen | (198 << 20), gfx_cf(tc, 0))
+            }
+        }
+        i += 1
+    }
+
+    // --- Section 2: MODELO LOCAL (GGUF) ---
+    gfx_clip(gfx, 0, 48, sbw, h)
+    let my_div = h - 338
+    gfx_rect(gfx, 12, my_div, sbw - 24, 1, gfx_rgb(30, 38, 54))
+    let sec2 = bytes("MODELO LOCAL (GGUF)")
+    let _s2 = gfx_draw_str(gfx, 14, my_div + 10, &sec2, gfx_cf(gfx_rgb(100, 116, 139), 1))
+
+    let active_m = ptr_r64(st, 32)
+    let avail_m = ptr_r64(st, 152)
+    for mi in 0..3 {
+        let cy = my_div + 34 + mi * 42
+        let is_act = if mi == active_m { 1 } else { 0 }
+        let is_ok = if (avail_m & (1 << mi)) != 0 { 1 } else { 0 }
+        let bg = if is_act == 1 { gfx_rgb(26, 36, 56) } else { gfx_rgb(20, 26, 39) }
+        let bd = if is_act == 1 { gfx_rgb(224, 122, 95) } else { gfx_rgb(34, 44, 65) }
+        gfx_rrect(gfx, 12, cy, sbw - 24, 36, bg)
+        gfx_border(gfx, 12, cy, sbw - 24, 36, bd)
+        let dc = if is_act == 1 { gfx_rgb(224, 122, 95) } else if is_ok == 1 { gfx_rgb(71, 85, 105) } else { gfx_rgb(45, 55, 72) }
+        gfx_dot(gfx, 24, cy + 18, 4, dc)
+
+        let mut mn = vec_new()
+        ag_model_label(mi, &mut mn)
+        let tc = if is_act == 1 { gfx_rgb(248, 250, 252) } else if is_ok == 1 { gfx_rgb(203, 213, 225) } else { gfx_rgb(100, 116, 139) }
+        let _m1 = gfx_draw_str(gfx, 36, cy + 4, &mn, gfx_cf(tc, 1))
+        if mi == 0 {
+            let sub0 = bytes("Sin censura · 1.9 GB")
+            let _m2 = gfx_draw_str(gfx, 36, cy + 19, &sub0, gfx_cf(gfx_rgb(100, 116, 139), 0))
+        } else if mi == 1 {
+            let sub1 = bytes("Código y lógica · 2.0 GB")
+            let _m2 = gfx_draw_str(gfx, 36, cy + 19, &sub1, gfx_cf(gfx_rgb(100, 116, 139), 0))
+        } else {
+            let sub2 = bytes("Turbo 78 tok/s · 0.4 GB")
+            let _m2 = gfx_draw_str(gfx, 36, cy + 19, &sub2, gfx_cf(gfx_rgb(100, 116, 139), 0))
+        }
+    }
+
+    // --- Section 3: CAPACIDADES ---
+    let cy_div = h - 172
+    gfx_rect(gfx, 12, cy_div, sbw - 24, 1, gfx_rgb(30, 38, 54))
+    let sec3 = bytes("CAPACIDADES")
+    let _s3 = gfx_draw_str(gfx, 14, cy_div + 10, &sec3, gfx_cf(gfx_rgb(100, 116, 139), 1))
+
+    for ci in 0..4 {
+        let ry = cy_div + 32 + ci * 26
+        let on = ptr_r64(st, 56 + ci * 8)
+        let tc = if on == 1 { gfx_rgb(226, 232, 240) } else { gfx_rgb(100, 116, 139) }
+        if ci == 0 { let l0 = bytes("Internet TLS 1.3") let _cl = gfx_draw_str(gfx, 14, ry + 2, &l0, gfx_cf(tc, 0)) }
+        else if ci == 1 { let l1 = bytes("Navegador Web") let _cl = gfx_draw_str(gfx, 14, ry + 2, &l1, gfx_cf(tc, 0)) }
+        else if ci == 2 { let l2 = bytes("Archivos Locales") let _cl = gfx_draw_str(gfx, 14, ry + 2, &l2, gfx_cf(tc, 0)) }
+        else { let l3 = bytes("Terminal Shell") let _cl = gfx_draw_str(gfx, 14, ry + 2, &l3, gfx_cf(tc, 0)) }
+        ui_draw_toggle(gfx, sbw - 46, ry + 2, on)
+    }
+
+    // Bottom Threads + Temperature control pills (y = h - 32 .. h - 10)
+    let py = h - 32
+    gfx_rrect(gfx, 12, py, 108, 22, gfx_rgb(22, 29, 43))
+    gfx_border(gfx, 12, py, 108, 22, gfx_rgb(40, 52, 76))
+    let th_l = bytes("Hilos: ")
+    let tx1 = gfx_draw_str(gfx, 22, py + 4, &th_l, gfx_cf(gfx_rgb(148, 163, 184), 3))
+    let _thv = gfx_draw_int(gfx, tx1, py + 4, ptr_r64(st, 40), gfx_cf(gfx_rgb(125, 211, 252), 3))
+
+    gfx_rrect(gfx, 128, py, 108, 22, gfx_rgb(22, 29, 43))
+    gfx_border(gfx, 128, py, 108, 22, gfx_rgb(40, 52, 76))
+    let tp_l = bytes("Temp: 0.")
+    let tx2 = gfx_draw_str(gfx, 138, py + 4, &tp_l, gfx_cf(gfx_rgb(148, 163, 184), 3))
+    let _tpv = gfx_draw_int(gfx, tx2, py + 4, ptr_r64(st, 48) / 10, gfx_cf(gfx_rgb(224, 122, 95), 3))
+}
+
+// Render Center Chat Workspace + Welcome Screen + Composer
+fn ui_render_center(gfx: i64, st: i64, input_buf: &VecI64) -> void {
+    let blink_on = ptr_r64(st, 496)
+    let w = ptr_r64(gfx, 8)
+    let h = ptr_r64(gfx, 16)
+    let x0 = ui_sb_w(w)
+    let x1 = w - ui_rp_w(w)
+    let cw = x1 - x0
+    let vp_y0 = 48
+    let vp_y1 = h - 106
+
+    gfx_clip(gfx, x0, vp_y0, x1, h)
+    gfx_rect(gfx, x0, vp_y0, cw, h - vp_y0, gfx_rgb(11, 14, 20))
+
+    let mc = ptr_r64(st, 264)
+    if mc == 0 {
+        // ---- Antigravity / Claude Welcome Canvas ----
+        gfx_clip(gfx, x0, vp_y0, x1, vp_y1)
+        let cx = x0 + cw / 2
+        let cy0 = vp_y0 + (vp_y1 - vp_y0) / 2 - 140
+        let mut top_y = cy0
+        if top_y < vp_y0 + 36 { top_y = vp_y0 + 36 }
+
+        // Large coral emblem
+        gfx_rrect(gfx, cx - 26, top_y, 52, 52, gfx_rgb(224, 122, 95))
+        let lp = bytes("p")
+        let _p = gfx_draw_str(gfx, cx - 8, top_y + 13, &lp, gfx_cf(gfx_rgb(255, 255, 255), 2))
+
+        let hero = bytes("¿En qué trabajamos hoy?")
+        let _h = gfx_draw_str(gfx, cx - 132, top_y + 68, &hero, gfx_cf(gfx_rgb(248, 250, 252), 2))
+        let sub = bytes("Motor GGUF AVX2 · Dolphin 3.0 Libre · Navegador TLS 1.3 · 100% punk")
+        let _s = gfx_draw_str(gfx, cx - 216, top_y + 102, &sub, gfx_cf(gfx_rgb(148, 163, 184), 0))
+
+        // 2x2 Starter Prompt Cards
+        let mut card_w = (cw - 72) / 2
+        if card_w > 290 { card_w = 290 }
+        let grid_w = card_w * 2 + 16
+        let gx0 = cx - grid_w / 2
+        let gy0 = top_y + 144
+
+        for ci in 0..4 {
+            let col_i = ci % 2
+            let row_i = ci / 2
+            let rx = gx0 + col_i * (card_w + 16)
+            let ry = gy0 + row_i * 78
+            gfx_rrect(gfx, rx, ry, card_w, 66, gfx_rgb(20, 25, 37))
+            gfx_border(gfx, rx, ry, card_w, 66, gfx_rgb(36, 46, 68))
+
+            let acc = if ci == 0 { gfx_rgb(16, 185, 129) }
+                      else if ci == 1 { gfx_rgb(99, 102, 241) }
+                      else if ci == 2 { gfx_rgb(224, 122, 95) }
+                      else { gfx_rgb(245, 158, 11) }
+            gfx_dot(gfx, rx + 18, ry + 20, 4, acc)
+
+            if ci == 0 {
+                let ct0 = bytes("Buscar en Internet (TLS 1.3)")
+                let cs0 = bytes("Ingredientes de Monster Energy")
+                let _t = gfx_draw_str(gfx, rx + 30, ry + 11, &ct0, gfx_cf(gfx_rgb(241, 245, 249), 1))
+                let _d = gfx_draw_str(gfx, rx + 16, ry + 36, &cs0, gfx_cf(gfx_rgb(148, 163, 184), 0))
+            } else if ci == 1 {
+                let ct1 = bytes("Analizar este proyecto")
+                let cs1 = bytes("Lee archivos locales y analiza código")
+                let _t = gfx_draw_str(gfx, rx + 30, ry + 11, &ct1, gfx_cf(gfx_rgb(241, 245, 249), 1))
+                let _d = gfx_draw_str(gfx, rx + 16, ry + 36, &cs1, gfx_cf(gfx_rgb(148, 163, 184), 0))
+            } else if ci == 2 {
+                let ct2 = bytes("Programar en punk")
+                let cs2 = bytes("Genera código nativo en lenguaje punk")
+                let _t = gfx_draw_str(gfx, rx + 30, ry + 11, &ct2, gfx_cf(gfx_rgb(241, 245, 249), 1))
+                let _d = gfx_draw_str(gfx, rx + 16, ry + 36, &cs2, gfx_cf(gfx_rgb(148, 163, 184), 0))
+            } else {
+                let ct3 = bytes("Diagnóstico en Terminal")
+                let cs3 = bytes("Ejecuta uname, CPU y RAM en la shell")
+                let _t = gfx_draw_str(gfx, rx + 30, ry + 11, &ct3, gfx_cf(gfx_rgb(241, 245, 249), 1))
+                let _d = gfx_draw_str(gfx, rx + 16, ry + 36, &cs3, gfx_cf(gfx_rgb(148, 163, 184), 0))
+            }
+        }
+    } else {
+        // ---- Active Scrollable Chat Thread ----
+        let pad_x = 24
+        let mut col_w = cw - pad_x * 2
+        if col_w > 640 { col_w = 640 }
+        let col_x = x0 + (cw - col_w) / 2
+        let arena = ptr_r64(st, 272)
+        let meta = ptr_r64(st, 288)
+
+        // Pass 1: exact total height measurement so auto-scroll to bottom is pixel-exact!
+        let mut total_h = 20
+        for mi in 0..mc {
+            let mo = mi * 32
+            let kind = ptr_r64(meta, mo)
+            let boff = ptr_r64(meta, mo + 8)
+            let blen = ptr_r64(meta, mo + 16)
+            if kind == 0 {
+                let bw = (col_w * 78) / 100
+                let th = gfx_wrap_md(gfx, 0, 0, arena + boff, blen | ((bw - 28) << 20), gfx_cf(0, 0))
+                total_h += th + 34
+            } else if kind >= 2 {
+                total_h += 66
+            } else {
+                let th = gfx_wrap_md(gfx, 0, 0, arena + boff, blen | ((col_w - 40) << 20), gfx_cf(0, 0))
+                let mh = if th < 22 { 22 } else { th }
+                total_h += mh + 46
+            }
+        }
+        ptr_w64(st, 192, total_h)
+        let vp_h = vp_y1 - vp_y0
+        let mut max_scr = total_h - vp_h
+        if max_scr < 0 { max_scr = 0 }
+        if ptr_r64(st, 184) == 1 {
+            ptr_w64(st, 176, max_scr)
+        } else {
+            let cs = ptr_r64(st, 176)
+            if cs > max_scr { ptr_w64(st, 176, max_scr) }
+            if cs < 0 { ptr_w64(st, 176, 0) }
+        }
+        let scr = ptr_r64(st, 176)
+
+        // Pass 2: draw visible chat cards & bubbles!
+        gfx_clip(gfx, x0, vp_y0, x1, vp_y1)
+        let mut cy = vp_y0 + 16 - scr
+        let astate = ptr_r64(st, 24)
+
+        for mi in 0..mc {
+            let mo = mi * 32
+            let kind = ptr_r64(meta, mo)
+            let boff = ptr_r64(meta, mo + 8)
+            let blen = ptr_r64(meta, mo + 16)
+            let tpack = ptr_r64(meta, mo + 24)
+            let toff = tpack & 4294967295
+            let tlen = tpack >> 32
+
+            if kind == 0 {
+                // User Bubble (right-aligned sleek indigo-slate card)
+                let bw = (col_w * 78) / 100
+                let th = gfx_wrap_md(gfx, 0, 0, arena + boff, blen | ((bw - 28) << 20), gfx_cf(0, 0))
+                let bh = th + 20
+                let bx = col_x + col_w - bw
+                if cy + bh > vp_y0 && cy < vp_y1 {
+                    gfx_rrect(gfx, bx, cy, bw, bh, gfx_rgb(27, 36, 56))
+                    gfx_border(gfx, bx, cy, bw, bh, gfx_rgb(47, 63, 96))
+                    let _d = gfx_wrap_md(gfx, bx + 14, cy + 10, arena + boff, blen | ((bw - 28) << 20) | (1 << 32), gfx_cf(gfx_rgb(248, 250, 252), 0))
+                }
+                cy += bh + 14
+            } else if kind >= 2 {
+                // Tool Execution Card (Internet TLS 1.3 / Files / Terminal)
+                let bh = 54
+                if cy + bh > vp_y0 && cy < vp_y1 {
+                    let acc = if kind == 2 { gfx_rgb(16, 185, 129) }
+                              else if kind == 3 { gfx_rgb(99, 102, 241) }
+                              else { gfx_rgb(245, 158, 11) }
+                    gfx_rrect(gfx, col_x + 36, cy, col_w - 36, bh, gfx_rgb(18, 24, 36))
+                    gfx_border(gfx, col_x + 36, cy, col_w - 36, bh, gfx_rgb(35, 47, 70))
+                    gfx_rect(gfx, col_x + 36, cy + 6, 3, bh - 12, acc)
+                    let chk = bytes("✓")
+                    let _c = gfx_draw_str(gfx, col_x + 48, cy + 8, &chk, gfx_cf(acc, 1))
+                    let _t = gfx_draw_buf_ellip(gfx, col_x + 64, cy + 8, arena + toff, tlen | ((col_w - 110) << 20), gfx_cf(gfx_rgb(226, 232, 240), 1))
+                    let _p = gfx_draw_buf_ellip(gfx, col_x + 48, cy + 29, arena + boff, blen | ((col_w - 94) << 20), gfx_cf(gfx_rgb(148, 163, 184), 3))
+                }
+                cy += bh + 12
+            } else {
+                // Assistant Response (clean editorial Claude-style block with coral 'p' avatar!)
+                let th = gfx_wrap_md(gfx, 0, 0, arena + boff, blen | ((col_w - 40) << 20), gfx_cf(0, 0))
+                let mh = if th < 22 { 22 } else { th }
+                if cy + mh + 34 > vp_y0 && cy < vp_y1 {
+                    gfx_rrect(gfx, col_x, cy, 26, 26, gfx_rgb(224, 122, 95))
+                    let lp = bytes("p")
+                    let _p = gfx_draw_str(gfx, col_x + 8, cy + 4, &lp, gfx_cf(gfx_rgb(255, 255, 255), 1))
+                    let _nm = gfx_draw_buf(gfx, col_x + 36, cy + 4, arena + toff, tlen, gfx_cf(gfx_rgb(248, 250, 252), 1))
+                    if blen == 0 && mi == mc - 1 && astate == 2 {
+                        let thk = bytes("Pensando y preparando respuesta...")
+                        let _tk = gfx_draw_str(gfx, col_x + 36, cy + 28, &thk, gfx_cf(gfx_rgb(148, 163, 184), 0))
+                    } else {
+                        let _d = gfx_wrap_md(gfx, col_x + 36, cy + 28, arena + boff, blen | ((col_w - 40) << 20) | (1 << 32), gfx_cf(gfx_rgb(226, 232, 240), 0))
+                        if mi == mc - 1 && astate == 2 {
+                            gfx_dot(gfx, col_x + 42, cy + 28 + mh + 4, 4, gfx_rgb(224, 122, 95))
+                        }
+                    }
+                }
+                cy += mh + 46
+            }
+        }
+
+        // Sleek scrollbar indicator on right edge of chat viewport
+        if max_scr > 0 {
+            let track_h = vp_h - 16
+            let mut thumb_h = (vp_h * track_h) / total_h
+            if thumb_h < 32 { thumb_h = 32 }
+            let thumb_y = vp_y0 + 8 + (scr * (track_h - thumb_h)) / max_scr
+            gfx_rrect(gfx, x1 - 9, thumb_y, 5, thumb_h, gfx_rgb(48, 60, 86))
+        }
+    }
+
+    // ---- Floating Bottom Composer Box ----
+    gfx_clip(gfx, x0, vp_y1, x1, h)
+    let pad_x = 20
+    let mut box_w = cw - pad_x * 2
+    if box_w > 660 { box_w = 660 }
+    let bx = x0 + (cw - box_w) / 2
+    let by = h - 96
+    let bh = 84
+    let focused = if ptr_r64(st, 168) == 0 { 1 } else { 0 }
+    let bd = if focused == 1 { gfx_rgb(224, 122, 95) } else { gfx_rgb(38, 48, 70) }
+    gfx_rrect(gfx, bx, by, box_w, bh, gfx_rgb(20, 26, 38))
+    gfx_border(gfx, bx, by, box_w, bh, bd)
+
+    // Input text line (clipped inside composer)
+    gfx_clip(gfx, bx + 14, by + 10, bx + box_w - 14, by + 48)
+    if vec_len(input_buf) == 0 {
+        let ph = bytes("Escribe tu mensaje, pega una URL o usa /web, /ls, /run...")
+        let _ph = gfx_draw_str(gfx, bx + 16, by + 16, &ph, gfx_cf(gfx_rgb(100, 116, 139), 0))
+        if focused == 1 && blink_on == 1 {
+            gfx_rect(gfx, bx + 16, by + 16, 2, 18, gfx_rgb(224, 122, 95))
+        }
+    } else {
+        // Scroll horizontally if text is longer than box_w - 36
+        let ilen = vec_len(input_buf)
+        let max_vis = box_w - 40
+        let mut start = 0
+        // Rough horizontal scroll if > 70 bytes
+        if ilen > 70 { start = ilen - 70 }
+        while start < ilen && (vec_get(input_buf, start) & 192) == 128 { start += 1 }
+        let mut vis = vec_new()
+        let mut k = start
+        while k < ilen { vec_push(&mut vis, vec_get(input_buf, k))  k += 1 }
+        let end_x = gfx_draw_str(gfx, bx + 16, by + 16, &vis, gfx_cf(gfx_rgb(248, 250, 252), 0))
+        let _mv = max_vis
+        if focused == 1 && blink_on == 1 {
+            gfx_rect(gfx, end_x + 2, by + 16, 2, 18, gfx_rgb(224, 122, 95))
+        }
+    }
+
+    // Composer bottom utility row
+    gfx_clip(gfx, x0, vp_y1, x1, h)
+    gfx_rect(gfx, bx + 12, by + 48, box_w - 24, 1, gfx_rgb(30, 39, 58))
+    let hint = bytes("Enter enviar  ·  /web buscar  ·  /ls  ·  /run")
+    let _ht = gfx_draw_str(gfx, bx + 16, by + 58, &hint, gfx_cf(gfx_rgb(100, 116, 139), 3))
+
+    // Action button: Enviar → OR Detener
+    let is_gen = if ptr_r64(st, 24) == 2 { 1 } else { 0 }
+    let btn_x = bx + box_w - 102
+    let btn_y = by + 53
+    let btn_bg = if is_gen == 1 { gfx_rgb(220, 38, 38) } else { gfx_rgb(224, 122, 95) }
+    gfx_rrect(gfx, btn_x, btn_y, 90, 24, btn_bg)
+    if is_gen == 1 {
+        let bl1 = bytes("Detener")
+        let _bl = gfx_draw_str(gfx, btn_x + 17, btn_y + 3, &bl1, gfx_cf(gfx_rgb(255, 255, 255), 1))
+    } else {
+        let bl2 = bytes("Enviar →")
+        let _bl = gfx_draw_str(gfx, btn_x + 15, btn_y + 3, &bl2, gfx_cf(gfx_rgb(255, 255, 255), 1))
+    }
+}
+
+// Render Right Panel: Tab 0 = Native TLS 1.3 Browser | Tab 1 = Code Editor | Tab 2 = Terminal
+fn ui_render_right(gfx: i64, st: i64, url_bar: &VecI64, term_in: &VecI64, link_hits: &mut VecI64) -> void {
+    let blink_on = ptr_r64(st, 496)
+    let w = ptr_r64(gfx, 8)
+    let h = ptr_r64(gfx, 16)
+    let rpw = ui_rp_w(w)
+    let rx = w - rpw
+    let tab = ptr_r64(st, 160)
+
+    gfx_clip(gfx, rx, 48, w, h)
+    gfx_rect(gfx, rx, 48, rpw, h - 48, gfx_rgb(15, 20, 31))
+    gfx_rect(gfx, rx, 48, 1, h - 48, gfx_rgb(30, 38, 54))
+
+    // Tab Header Bar (y = 48..88)
+    gfx_rect(gfx, rx + 1, 48, rpw - 1, 40, gfx_rgb(13, 17, 26))
+    gfx_rect(gfx, rx + 1, 87, rpw - 1, 1, gfx_rgb(30, 38, 54))
+    let tw = (rpw - 2) / 3
+    for ti in 0..3 {
+        let tx = rx + 1 + ti * tw
+        let active = if ti == tab { 1 } else { 0 }
+        if active == 1 {
+            gfx_rect(gfx, tx, 48, tw, 39, gfx_rgb(19, 25, 38))
+            gfx_rect(gfx, tx + 14, 85, tw - 28, 2, gfx_rgb(224, 122, 95))
+        }
+        let tc = if active == 1 { gfx_rgb(248, 250, 252) } else { gfx_rgb(120, 136, 160) }
+        let tfid = if active == 1 { 1 } else { 0 }
+        if ti == 0 { let t0 = bytes("Navegador") let _t = gfx_draw_str(gfx, tx + 34, 59, &t0, gfx_cf(tc, tfid)) }
+        else if ti == 1 { let t1 = bytes("Editor") let _t = gfx_draw_str(gfx, tx + 44, 59, &t1, gfx_cf(tc, tfid)) }
+        else { let t2 = bytes("Terminal") let _t = gfx_draw_str(gfx, tx + 38, 59, &t2, gfx_cf(tc, tfid)) }
+    }
+
+    vec_clear(link_hits)
+
+    if tab == 0 {
+        // ---- TAB 0: NATIVE TLS 1.3 WEB BROWSER ----
+        // URL Bar (y = 96..126)
+        let u_focus = if ptr_r64(st, 168) == 1 { 1 } else { 0 }
+        let uw = rpw - 166
+        gfx_rrect(gfx, rx + 12, 96, uw, 28, gfx_rgb(11, 15, 23))
+        let ubd = if u_focus == 1 { gfx_rgb(59, 130, 246) } else { gfx_rgb(36, 47, 68) }
+        gfx_border(gfx, rx + 12, 96, uw, 28, ubd)
+        gfx_dot(gfx, rx + 24, 110, 4, gfx_rgb(16, 185, 129))
+        gfx_clip(gfx, rx + 34, 96, rx + 10 + uw, 124)
+        let uend = gfx_draw_str(gfx, rx + 34, 102, url_bar, gfx_cf(gfx_rgb(226, 232, 240), 3))
+        if u_focus == 1 && blink_on == 1 {
+            gfx_rect(gfx, uend + 2, 102, 2, 15, gfx_rgb(59, 130, 246))
+        }
+
+        gfx_clip(gfx, rx, 88, w, h)
+        // "Ir" button
+        gfx_rrect(gfx, rx + 16 + uw, 96, 38, 28, gfx_rgb(37, 99, 235))
+        let gir = bytes("Ir")
+        let _ir = gfx_draw_str(gfx, rx + 29 + uw, 101, &gir, gfx_cf(gfx_rgb(255, 255, 255), 1))
+        // "Enviar a IA" button (injects browser page into AI!)
+        gfx_rrect(gfx, rx + 60 + uw, 96, 94, 28, gfx_rgb(26, 36, 56))
+        gfx_border(gfx, rx + 60 + uw, 96, 94, 28, gfx_rgb(52, 70, 105))
+        let gal = bytes("Enviar a IA")
+        let _al = gfx_draw_str(gfx, rx + 71 + uw, 101, &gal, gfx_cf(gfx_rgb(224, 122, 95), 1))
+
+        // Quick bookmarks row (y = 132..156)
+        for bi in 0..3 {
+            let bx = rx + 12 + bi * 114
+            gfx_rrect(gfx, bx, 132, 106, 22, gfx_rgb(21, 28, 42))
+            gfx_border(gfx, bx, 132, 106, 22, gfx_rgb(35, 46, 68))
+            if bi == 0 { let b0 = bytes("Wiki ES") let _b = gfx_draw_str(gfx, bx + 26, 135, &b0, gfx_cf(gfx_rgb(148, 163, 184), 0)) }
+            else if bi == 1 { let b1 = bytes("Hacker News") let _b = gfx_draw_str(gfx, bx + 11, 135, &b1, gfx_cf(gfx_rgb(148, 163, 184), 0)) }
+            else { let b2 = bytes("punk GitHub") let _b = gfx_draw_str(gfx, bx + 14, 135, &b2, gfx_cf(gfx_rgb(148, 163, 184), 0)) }
+        }
+
+        // Scrollable Readable Web Document (y = 164 .. h - 28)
+        let wy0 = 164
+        let wy1 = h - 28
+        gfx_clip(gfx, rx + 10, wy0, w - 10, wy1)
+        gfx_rrect(gfx, rx + 12, wy0, rpw - 24, wy1 - wy0, gfx_rgb(12, 16, 24))
+        gfx_border(gfx, rx + 12, wy0, rpw - 24, wy1 - wy0, gfx_rgb(28, 37, 54))
+
+        let wscr = ptr_r64(st, 200)
+        let mut cy = wy0 + 14 - wscr
+        let pw = rpw - 52
+        // Page Title
+        let tl = ptr_r64(st, 456)
+        if tl > 0 {
+            let th = gfx_wrap_md(gfx, rx + 24, cy, ptr_r64(st, 448), tl | (pw << 20) | (1 << 32), gfx_cf(gfx_rgb(248, 250, 252), 1))
+            cy += th + 10
+            gfx_rect(gfx, rx + 24, cy - 4, pw, 1, gfx_rgb(30, 39, 58))
+        }
+        // Page Body
+        let bl = ptr_r64(st, 472)
+        if bl > 0 {
+            let bh = gfx_wrap_md(gfx, rx + 24, cy + 4, ptr_r64(st, 464), bl | (pw << 20) | (1 << 32), gfx_cf(gfx_rgb(203, 213, 225), 0))
+            cy += bh + 18
+        }
+        // Clickable Links section
+        let ll = ptr_r64(st, 488)
+        if ll > 0 {
+            let lbuf = ptr_r64(st, 480)
+            let lhdr = bytes("Enlaces navegables (clic para abrir):")
+            let _lh = gfx_draw_str(gfx, rx + 24, cy, &lhdr, gfx_cf(gfx_rgb(100, 116, 139), 1))
+            cy += 24
+            let mut pos = 0
+            let mut lidx = 0
+            while pos < ll && lidx < 14 {
+                let mut tabp = pos
+                while tabp < ll && ptr_r8(lbuf, tabp) != 9 && ptr_r8(lbuf, tabp) != 10 { tabp += 1 }
+                let mut eol = tabp
+                while eol < ll && ptr_r8(lbuf, eol) != 10 { eol += 1 }
+                if tabp > pos && eol > tabp + 1 {
+                    if cy + 24 > wy0 && cy < wy1 {
+                        gfx_rrect(gfx, rx + 22, cy, pw + 4, 24, gfx_rgb(19, 27, 42))
+                        let ar = bytes("→")
+                        let _ar = gfx_draw_str(gfx, rx + 30, cy + 4, &ar, gfx_cf(gfx_rgb(56, 189, 248), 0))
+                        let _lt = gfx_draw_buf_ellip(gfx, rx + 46, cy + 4, lbuf + pos, (tabp - pos) | ((pw - 26) << 20), gfx_cf(gfx_rgb(125, 211, 252), 0))
+                        // Store hit box: [y0, y1, url_off, url_len]
+                        vec_push(link_hits, cy)
+                        vec_push(link_hits, cy + 24)
+                        vec_push(link_hits, tabp + 1)
+                        vec_push(link_hits, eol - (tabp + 1))
+                    }
+                    cy += 28
+                    lidx += 1
+                }
+                pos = eol + 1
+            }
+        }
+
+        // Browser footer
+        gfx_clip(gfx, rx, wy1, w, h)
+        let bf = bytes("TLS 1.3 Nativo · 0 curl · 0 OpenSSL · ")
+        let bx1 = gfx_draw_str(gfx, rx + 14, h - 22, &bf, gfx_cf(gfx_rgb(100, 116, 139), 3))
+        let bx2 = gfx_draw_int(gfx, bx1, h - 22, ptr_r64(st, 248), gfx_cf(gfx_rgb(16, 185, 129), 3))
+        let bb = bytes(" B")
+        let _bb = gfx_draw_str(gfx, bx2, h - 22, &bb, gfx_cf(gfx_rgb(100, 116, 139), 3))
+
+    } else if tab == 1 {
+        // ---- TAB 1: LIVE CODE EDITOR ----
+        let epl = ptr_r64(st, 392)
+        let ep = ptr_r64(st, 384)
+        // Extract basename
+        let mut bs = epl
+        while bs > 0 && ptr_r8(ep, bs - 1) != 47 { bs -= 1 }
+        if epl > 0 {
+            let _fn = gfx_draw_buf_ellip(gfx, rx + 14, 102, ep + bs, (epl - bs) | (160 << 20), gfx_cf(gfx_rgb(241, 245, 249), 1))
+        } else {
+            let nf = bytes("Selecciona un archivo ←")
+            let _nf = gfx_draw_str(gfx, rx + 14, 102, &nf, gfx_cf(gfx_rgb(100, 116, 139), 0))
+        }
+        // Action buttons: Guardar | Ejecutar | Al Chat
+        gfx_rrect(gfx, w - 252, 96, 74, 28, gfx_rgb(16, 120, 86))
+        let g1 = bytes("Guardar")
+        let _g1 = gfx_draw_str(gfx, w - 241, 101, &g1, gfx_cf(gfx_rgb(255, 255, 255), 1))
+
+        gfx_rrect(gfx, w - 172, 96, 78, 28, gfx_rgb(79, 70, 229))
+        let g2 = bytes("Ejecutar")
+        let _g2 = gfx_draw_str(gfx, w - 161, 101, &g2, gfx_cf(gfx_rgb(255, 255, 255), 1))
+
+        gfx_rrect(gfx, w - 88, 96, 76, 28, gfx_rgb(26, 36, 56))
+        gfx_border(gfx, w - 88, 96, 76, 28, gfx_rgb(52, 70, 105))
+        let g3 = bytes("Al Chat")
+        let _g3 = gfx_draw_str(gfx, w - 74, 101, &g3, gfx_cf(gfx_rgb(224, 122, 95), 1))
+
+        // Code Canvas (y = 134 .. h - 26)
+        let ey0 = 134
+        let ey1 = h - 26
+        gfx_clip(gfx, rx + 10, ey0, w - 10, ey1)
+        gfx_rrect(gfx, rx + 12, ey0, rpw - 24, ey1 - ey0, gfx_rgb(10, 13, 20))
+        let efoc = if ptr_r64(st, 168) == 2 { 1 } else { 0 }
+        let ebd = if efoc == 1 { gfx_rgb(99, 102, 241) } else { gfx_rgb(28, 37, 54) }
+        gfx_border(gfx, rx + 12, ey0, rpw - 24, ey1 - ey0, ebd)
+        gfx_rect(gfx, rx + 50, ey0 + 1, 1, ey1 - ey0 - 2, gfx_rgb(25, 33, 48))
+
+        let eb = ptr_r64(st, 368)
+        let el = ptr_r64(st, 376)
+        let escr = ptr_r64(st, 208)
+        let mut cy = ey0 + 10 - escr
+        let mut pos = 0
+        let mut lno = 1
+        while pos <= el {
+            let mut eol = pos
+            while eol < el && ptr_r8(eb, eol) != 10 { eol += 1 }
+            if cy + 18 > ey0 && cy < ey1 {
+                let _ln = gfx_draw_int(gfx, rx + 18, cy, lno, gfx_cf(gfx_rgb(71, 85, 105), 3))
+                // Basic .pnk syntax color per line (comments / fn / imports / code)
+                let llen = eol - pos
+                let mut lcol = gfx_rgb(226, 232, 240)
+                let mut ns = pos
+                while ns < eol && (ptr_r8(eb, ns) == 32 || ptr_r8(eb, ns) == 9) { ns += 1 }
+                if ns + 1 < eol && ptr_r8(eb, ns) == 47 && ptr_r8(eb, ns + 1) == 47 {
+                    lcol = gfx_rgb(100, 116, 139) // comment
+                } else if ns + 2 < eol && ptr_r8(eb, ns) == 102 && ptr_r8(eb, ns + 1) == 110 && ptr_r8(eb, ns + 2) == 32 {
+                    lcol = gfx_rgb(192, 132, 252) // fn declaration
+                } else if ns + 6 < eol && ptr_r8(eb, ns) == 105 && ptr_r8(eb, ns + 1) == 109 && ptr_r8(eb, ns + 2) == 112 {
+                    lcol = gfx_rgb(251, 191, 36)  // import
+                }
+                let ex = gfx_draw_buf_ellip(gfx, rx + 58, cy, eb + pos, llen | ((rpw - 76) << 20), gfx_cf(lcol, 3))
+                if eol == el && efoc == 1 && blink_on == 1 {
+                    gfx_rect(gfx, ex + 1, cy, 2, 15, gfx_rgb(224, 122, 95))
+                }
+            }
+            cy += 18
+            lno += 1
+            if eol >= el { break }
+            pos = eol + 1
+        }
+        gfx_clip(gfx, rx, ey1, w, h)
+        if ptr_r64(st, 240) == 1 {
+            let ef1 = bytes("Modificado · Pulsa Guardar")
+            let _ef = gfx_draw_str(gfx, rx + 14, h - 20, &ef1, gfx_cf(gfx_rgb(245, 158, 11), 3))
+        } else {
+            let ef2 = bytes("DejaVu Mono · Clic para editar al final")
+            let _ef = gfx_draw_str(gfx, rx + 14, h - 20, &ef2, gfx_cf(gfx_rgb(100, 116, 139), 3))
+        }
+
+    } else {
+        // ---- TAB 2: LIVE PROJECT TERMINAL ----
+        let ty0 = 98
+        let ty1 = h - 54
+        gfx_clip(gfx, rx + 10, ty0, w - 10, ty1)
+        gfx_rrect(gfx, rx + 12, ty0, rpw - 24, ty1 - ty0, gfx_rgb(8, 11, 17))
+        gfx_border(gfx, rx + 12, ty0, rpw - 24, ty1 - ty0, gfx_rgb(28, 37, 54))
+
+        let tb = ptr_r64(st, 400)
+        let tl = ptr_r64(st, 408)
+        let th = gfx_wrap_md(gfx, 0, 0, tb, tl | ((rpw - 44) << 20), gfx_cf(0, 3))
+        let vh = ty1 - ty0 - 20
+        let mut tscr = ptr_r64(st, 216)
+        if th > vh { tscr = th - vh }
+        let _td = gfx_wrap_md(gfx, rx + 22, ty0 + 10 - tscr, tb, tl | ((rpw - 44) << 20) | (1 << 32), gfx_cf(gfx_rgb(167, 243, 208), 3))
+
+        // Terminal Input Bar (y = h - 46 .. h - 12)
+        gfx_clip(gfx, rx, ty1, w, h)
+        let tfoc = if ptr_r64(st, 168) == 3 { 1 } else { 0 }
+        let tbd = if tfoc == 1 { gfx_rgb(16, 185, 129) } else { gfx_rgb(36, 47, 68) }
+        gfx_rrect(gfx, rx + 12, h - 44, rpw - 96, 30, gfx_rgb(12, 16, 25))
+        gfx_border(gfx, rx + 12, h - 44, rpw - 96, 30, tbd)
+        let pr = bytes("$ ")
+        let px = gfx_draw_str(gfx, rx + 20, h - 37, &pr, gfx_cf(gfx_rgb(52, 211, 153), 3))
+        let ex = gfx_draw_str(gfx, px, h - 37, term_in, gfx_cf(gfx_rgb(241, 245, 249), 3))
+        if tfoc == 1 && blink_on == 1 {
+            gfx_rect(gfx, ex + 2, h - 37, 2, 15, gfx_rgb(52, 211, 153))
+        }
+        gfx_rrect(gfx, w - 78, h - 44, 66, 30, gfx_rgb(16, 120, 86))
+        let rb = bytes("Run")
+        let _rb = gfx_draw_str(gfx, w - 58, h - 38, &rb, gfx_cf(gfx_rgb(255, 255, 255), 1))
+    }
+}
+
+fn ui_render_all(gfx: i64, st: i64, input_buf: &VecI64, url_bar: &VecI64, term_in: &VecI64, link_hits: &mut VecI64) -> void {
+    ui_render_header(gfx, st)
+    ui_render_sidebar(gfx, st)
+    ui_render_center(gfx, st, input_buf)
+    ui_render_right(gfx, st, url_bar, term_in, link_hits)
+}
+
+// Helper: execute Browser navigation to `url_bar`
+fn ui_browse_now(st: i64, url_bar: &mut VecI64) -> void {
+    if vec_len(url_bar) == 0 { return }
+    let stxt = bytes("Descargando TLS 1.3...")
+    ag_set_status(st, &stxt)
+    let mut pt = vec_new()  let mut pb = vec_new()  let mut pl = vec_new()
+    let r = web_browse_live(url_bar, &mut pt, &mut pb, &mut pl)
+    let rok = if r > 0 { r } else { 0 }
+    ptr_w64(st, 248, rok)
+    ptr_w64(st, 456, ag_copy_vec_to_ptr(ptr_r64(st, 448), &pt, 500))
+    ptr_w64(st, 472, ag_copy_vec_to_ptr(ptr_r64(st, 464), &pb, 64000))
+    ptr_w64(st, 488, ag_copy_vec_to_ptr(ptr_r64(st, 480), &pl, 16000))
+    ptr_w64(st, 200, 0)
+    let ok = bytes("Página cargada (TLS 1.3)")
+    ag_set_status(st, &ok)
+}
+
+// ============================================================================
+// MAIN — Native X11 Startup, Demo Screenshot Mode, & 0%-Idle Event Loop
+// Usage:
+//   ./punkai_studio [xauth_path] [cwd] [ai_dir]
+//   ./punkai_studio --demo-shot <out.ppm> [cwd] [ai_dir]
+// ============================================================================
+fn main() -> i64 {
+    let ac = argc()
+    let mut demo_mode = 0
+    let mut demo_out = vec_new()
+    let mut auth_path = vec_new()
+    let mut cwd = bytes(".")
+    let mut ai_dir = bytes(".")
+
+    if ac >= 3 {
+        let mut a1 = vec_new()
+        argv_read(1, &mut a1)
+        let dflag = bytes("--demo-shot")
+        let wflag = bytes("--welcome-shot")
+        if ag_has_prefix(&a1, &dflag) == 1 {
+            demo_mode = 1
+            argv_read(2, &mut demo_out)
+            if ac >= 4 { vec_clear(&mut cwd) argv_read(3, &mut cwd) }
+            if ac >= 5 { vec_clear(&mut ai_dir) argv_read(4, &mut ai_dir) }
+        } else if ag_has_prefix(&a1, &wflag) == 1 {
+            demo_mode = 2
+            argv_read(2, &mut demo_out)
+            if ac >= 4 { vec_clear(&mut cwd) argv_read(3, &mut cwd) }
+            if ac >= 5 { vec_clear(&mut ai_dir) argv_read(4, &mut ai_dir) }
+        } else {
+            append_vec(&mut auth_path, &a1)
+            vec_clear(&mut cwd)
+            argv_read(2, &mut cwd)
+            if ac >= 4 { vec_clear(&mut ai_dir) argv_read(3, &mut ai_dir) }
+        }
+    } else if ac == 2 {
+        argv_read(1, &mut auth_path)
+    }
+
+    // Load 8-bit anti-aliased Spanish font atlas STUDIOFONT.DAT
+    let mut font_path = vec_new()
+    append_vec(&mut font_path, &ai_dir)
+    let sf = bytes("/STUDIOFONT.DAT")
+    append_vec(&mut font_path, &sf)
+    let mut font_ptr = ml_mmap_file(&font_path)
+    if font_ptr == 0 {
+        let f2 = bytes("STUDIOFONT.DAT")
+        font_ptr = ml_mmap_file(&f2)
+        if font_ptr == 0 {
+            println("punkai_studio: no se encontro STUDIOFONT.DAT")
+            return 2
+        }
+    }
+
+    let mut win_w = 1380
+    let mut win_h = 860
+    let fb_ptr = ml_alloc(2560 * 1440 * 4)
+    let gfx = ml_alloc(64)
+    ptr_w64(gfx, 0, fb_ptr)
+    ptr_w64(gfx, 8, win_w)
+    ptr_w64(gfx, 16, win_h)
+    ptr_w64(gfx, 24, font_ptr)
+    gfx_unclip(gfx)
+
+    let st = ag_init_state(&ai_dir, &cwd)
+    ag_refresh_files(st)
+
+    let mut input_buf = vec_new()
+    let mut url_bar = bytes("https://es.wikipedia.org/wiki/Monster_Energy")
+    let mut term_in = vec_new()
+    let mut link_hits = vec_new()
+
+    // ---- Automated Live Demo Screenshot Mode (for pixel-level visual QA!) ----
+    if demo_mode == 2 {
+        let ready_m = bytes("Listo · Dolphin 3.0 3B Libre")
+        ptr_w64(st, 24, 1)
+        ag_set_status(st, &ready_m)
+        ptr_w64(st, 496, 1)
+        ui_render_all(gfx, st, &input_buf, &url_bar, &term_in, &mut link_hits)
+        let _wr = gfx_save_ppm(gfx, &demo_out)
+        println("WELCOME_SHOT_OK {}x{}", win_w, win_h)
+        return 0
+    }
+    if demo_mode == 1 {
+        let _pid = ag_start_engine(st)
+        // Wait up to 3s for READY
+        for _ in 0..60 {
+            let m = ml_poll2(-1, ptr_r64(st, 16), 50)
+            if (m & 2) != 0 { ag_poll_ai(st) }
+            if ptr_r64(st, 24) == 1 { break }
+        }
+        // Run a REAL live TLS 1.3 web search + REAL Dolphin 3.0 response!
+        let q = bytes("¿De qué está compuesta la bebida Monster Energy?")
+        ag_submit_prompt(st, &q, &mut url_bar)
+        for _ in 0..900 {
+            let m = ml_poll2(-1, ptr_r64(st, 16), 50)
+            if (m & 2) != 0 { ag_poll_ai(st) }
+            if ptr_r64(st, 24) == 1 { break }
+        }
+        ptr_w64(st, 496, 1)
+        ui_render_all(gfx, st, &input_buf, &url_bar, &term_in, &mut link_hits)
+        let _wr = gfx_save_ppm(gfx, &demo_out)
+        ag_stop_engine(st)
+        println("DEMO_SHOT_OK {}x{} msgs={} tps_x10={}", win_w, win_h, ptr_r64(st, 264), ptr_r64(st, 88))
+        return 0
+    }
+
+    // ---- Direct Native X11 Connection (0 libX11, 0 GTK, 0 libc!) ----
+    let mut auth_name = vec_new()
+    let mut auth_data = vec_new()
+    if vec_len(&auth_path) > 0 {
+        let mut raw = vec_new()
+        let rlen = fs_read_vpath(&auth_path, &mut raw)
+        if rlen >= 12 {
+            let mut pos = 2
+            pos = pos + 2 + xr_u16_be(&raw, pos)
+            pos = pos + 2 + xr_u16_be(&raw, pos)
+            let nlen = xr_u16_be(&raw, pos)
+            pos = pos + 2
+            for i in 0..nlen { vec_push(&mut auth_name, vec_get(&raw, pos + i)) }
+            pos = pos + nlen
+            let clen = xr_u16_be(&raw, pos)
+            pos = pos + 2
+            for i in 0..clen { vec_push(&mut auth_data, vec_get(&raw, pos + i)) }
+        }
+    }
+
+    let xfd = x11_connect()
+    if xfd < 0 {
+        println("punkAI Studio 3.0: no se pudo conectar a X11 (/tmp/.X11-unix/X0)")
+        return 1
+    }
+
+    let nlen = vec_len(&auth_name)
+    let clen = vec_len(&auth_data)
+    let npad = (4 - (nlen % 4)) % 4
+    let cpad = (4 - (clen % 4)) % 4
+    sys_write_byte(xfd, 108)
+    sys_write_byte(xfd, 0)
+    xw_u16(xfd, 11)
+    xw_u16(xfd, 0)
+    xw_u16(xfd, nlen)
+    xw_u16(xfd, clen)
+    xw_u16(xfd, 0)
+    for i in 0..nlen { sys_write_byte(xfd, vec_get(&auth_name, i)) }
+    for i in 0..npad { sys_write_byte(xfd, 0) }
+    for i in 0..clen { sys_write_byte(xfd, vec_get(&auth_data, i)) }
+    for i in 0..cpad { sys_write_byte(xfd, 0) }
+
+    let status = sys_read_byte(xfd)
+    let _b1 = sys_read_byte(xfd)
+    let _maj = sys_read_byte(xfd) | (sys_read_byte(xfd) << 8)
+    let _min = sys_read_byte(xfd) | (sys_read_byte(xfd) << 8)
+    let extra_bytes = (sys_read_byte(xfd) | (sys_read_byte(xfd) << 8)) * 4
+    let mut setup = vec_new()
+    for _ in 0..extra_bytes { vec_push(&mut setup, sys_read_byte(xfd)) }
+    if status != 1 {
+        println("punkAI Studio 3.0: X11 rechazo la autenticacion (verifica $XAUTHORITY)")
+        sys_close(xfd)
+        return 1
+    }
+
+    let rid_base = xr_u32_le(&setup, 4)
+    let vendor_len = xr_u16_le(&setup, 16)
+    let num_formats = vec_get(&setup, 21)
+    let vpad = (4 - (vendor_len % 4)) % 4
+    let scr_off = 32 + vendor_len + vpad + num_formats * 8
+    let root_win = xr_u32_le(&setup, scr_off)
+    let root_depth = vec_get(&setup, scr_off + 38)
+
+    let win = rid_base + 1
+    let gc  = rid_base + 2
+    let mut pix = rid_base + 3
+    let mut next_rid = rid_base + 4
+
+    // CreateWindow (KeyPress | ButtonPress | Exposure | StructureNotify = 163845)
+    sys_write_byte(xfd, 1)
+    sys_write_byte(xfd, root_depth)
+    xw_u16(xfd, 10)
+    xw_u32(xfd, win)
+    xw_u32(xfd, root_win)
+    xw_u16(xfd, 40)
+    xw_u16(xfd, 30)
+    xw_u16(xfd, win_w)
+    xw_u16(xfd, win_h)
+    xw_u16(xfd, 0)
+    xw_u16(xfd, 1)
+    xw_u32(xfd, 0)
+    xw_u32(xfd, 2050)
+    xw_u32(xfd, gfx_rgb(11, 14, 20))
+    xw_u32(xfd, 163845)
+
+    // Window Title: "punkAI Studio 3.0 (100% Native punk)" (36 bytes = 9 words)
+    let wtitle = bytes("punkAI Studio 3.0 (100% Native punk)")
+    sys_write_byte(xfd, 18)
+    sys_write_byte(xfd, 0)
+    xw_u16(xfd, 15)
+    xw_u32(xfd, win)
+    xw_u32(xfd, 39)
+    xw_u32(xfd, 31)
+    sys_write_byte(xfd, 8)
+    sys_write_byte(xfd, 0)
+    xw_u16(xfd, 0)
+    xw_u32(xfd, 36)
+    for i in 0..36 { sys_write_byte(xfd, vec_get(&wtitle, i)) }
+
+    // CreateGC + Pixmap + MapWindow
+    sys_write_byte(xfd, 55)
+    sys_write_byte(xfd, 0)
+    xw_u16(xfd, 5)
+    xw_u32(xfd, gc)
+    xw_u32(xfd, win)
+    xw_u32(xfd, 4)
+    xw_u32(xfd, 16777215)
+
+    x_create_pixmap(xfd, root_depth, pix, win, win_w, win_h)
+    sys_write_byte(xfd, 8)
+    sys_write_byte(xfd, 0)
+    xw_u16(xfd, 2)
+    xw_u32(xfd, win)
+
+    // Launch warm local GGUF engine in background immediately!
+    let _ep = ag_start_engine(st)
+
+    let mut blink_on = 1
+    let mut last_blink = ml_time_us()
+    let mut running = 1
+
+    while running == 1 {
+        if ptr_r64(st, 256) == 1 {
+            ptr_w64(st, 496, blink_on)
+            ui_render_all(gfx, st, &input_buf, &url_bar, &term_in, &mut link_hits)
+            let _b = ml_x11_blit_u32(xfd, pix, gc, fb_ptr, win_w | (win_h << 16), root_depth)
+            x_copy_area(xfd, pix, win, gc, win_w, win_h)
+            ptr_w64(st, 256, 0)
+        }
+
+        // Poll X11 + AI pipe (and non-blocking terminal if active): 0% idle CPU!
+        let ai_fd = ptr_r64(st, 16)
+        let term_fd = ptr_r64(st, 136)
+        let wait_ms = if term_fd >= 0 { 20 } else if ptr_r64(st, 24) == 2 { 16 } else { 450 }
+        let mask = ml_poll2(xfd, ai_fd, wait_ms)
+
+        if (mask & 8) != 0 { break } // X11 window closed / server disconnect
+        if (mask & 2) != 0 || (mask & 4) != 0 { ag_poll_ai(st) }
+        if term_fd >= 0 { ag_poll_term(st) }
+
+        // Smooth cursor blink every 550ms
+        let now = ml_time_us()
+        if now - last_blink >= 550000 {
+            blink_on = 1 - blink_on
+            last_blink = now
+            ptr_w64(st, 256, 1)
+        }
+
+        // Drain ALL pending X11 events so input & scroll feel instantaneous!
+        while (ml_poll2(xfd, -1, 0) & 1) != 0 {
+            let b0 = sys_read_byte(xfd)
+            if b0 < 0 { running = 0  break }
+            let mut ev = vec_new()
+            vec_push(&mut ev, b0)
+            for _ in 1..32 {
+                let b = sys_read_byte(xfd)
+                if b < 0 { running = 0  break }
+                vec_push(&mut ev, b)
+            }
+            if running == 0 { break }
+            let etype = vec_get(&ev, 0) & 127
+
+            if etype == 12 {
+                // Expose
+                x_copy_area(xfd, pix, win, gc, win_w, win_h)
+            } else if etype == 22 {
+                // ConfigureNotify (live window resize!)
+                let nw = xr_u16_le(&ev, 20)
+                let nh = xr_u16_le(&ev, 22)
+                if nw >= 880 && nh >= 560 && nw <= 2560 && nh <= 1440 && (nw != win_w || nh != win_h) {
+                    win_w = nw
+                    win_h = nh
+                    ptr_w64(gfx, 8, win_w)
+                    ptr_w64(gfx, 16, win_h)
+                    gfx_unclip(gfx)
+                    x_free_pixmap(xfd, pix)
+                    pix = next_rid
+                    next_rid += 1
+                    x_create_pixmap(xfd, root_depth, pix, win, win_w, win_h)
+                    ptr_w64(st, 256, 1)
+                }
+            } else if etype == 4 {
+                // ButtonPress (mouse click or wheel scroll)
+                let btn = vec_get(&ev, 1)
+                let mx = xr_u16_le(&ev, 24)
+                let my = xr_u16_le(&ev, 26)
+                let sbw = ui_sb_w(win_w)
+                let rpw = ui_rp_w(win_w)
+                let rx = win_w - rpw
+
+                if btn == 4 || btn == 5 {
+                    let delta = if btn == 4 { -48 } else { 48 }
+                    if mx < sbw {
+                        let ns = ptr_r64(st, 224) + delta
+                        let nsc = if ns < 0 { 0 } else { ns }
+                        ptr_w64(st, 224, nsc)
+                    } else if mx < rx {
+                        ptr_w64(st, 184, 0)
+                        let ns = ptr_r64(st, 176) + delta
+                        let nsc = if ns < 0 { 0 } else { ns }
+                        ptr_w64(st, 176, nsc)
+                    } else {
+                        let tab = ptr_r64(st, 160)
+                        if tab == 0 {
+                            let ns = ptr_r64(st, 200) + delta
+                            let nsc = if ns < 0 { 0 } else { ns }
+                            ptr_w64(st, 200, nsc)
+                        } else if tab == 1 {
+                            let ns = ptr_r64(st, 208) + delta
+                            let nsc = if ns < 0 { 0 } else { ns }
+                            ptr_w64(st, 208, nsc)
+                        } else {
+                            let ns = ptr_r64(st, 216) + delta
+                            let nsc = if ns < 0 { 0 } else { ns }
+                            ptr_w64(st, 216, nsc)
+                        }
+                    }
+                    ptr_w64(st, 256, 1)
+                } else if btn == 1 {
+                    // ---- LEFT CLICK DISPATCH ----
+                    if my < 48 {
+                        // "+ Nuevo Chat" button
+                        if mx >= win_w - 134 && mx <= win_w - 14 {
+                            ag_reset_chat(st)
+                            vec_clear(&mut input_buf)
+                        }
+                    } else if mx < sbw {
+                        // ---- LEFT SIDEBAR CLICKS ----
+                        let my_div = win_h - 338
+                        let cy_div = win_h - 172
+                        if my >= 52 && my <= 76 && mx >= 200 && mx <= 238 {
+                            ag_cd_parent(st)
+                        } else if my >= 104 && my < win_h - 344 {
+                            let idx = (my - 104 + ptr_r64(st, 224)) / 24
+                            ag_open_entry(st, idx)
+                        } else if my >= my_div + 34 && my < my_div + 34 + 126 {
+                            let mi = (my - (my_div + 34)) / 42
+                            if mi >= 0 && mi < 3 && (ptr_r64(st, 152) & (1 << mi)) != 0 && mi != ptr_r64(st, 32) {
+                                ptr_w64(st, 32, mi)
+                                let _r = ag_start_engine(st)
+                            }
+                        } else if my >= cy_div + 32 && my < cy_div + 32 + 104 {
+                            let ci = (my - (cy_div + 32)) / 26
+                            if ci >= 0 && ci < 4 {
+                                let cur = ptr_r64(st, 56 + ci * 8)
+                                ptr_w64(st, 56 + ci * 8, 1 - cur)
+                                ptr_w64(st, 256, 1)
+                            }
+                        } else if my >= win_h - 34 && my <= win_h - 8 {
+                            if mx < 124 {
+                                let t = ptr_r64(st, 40)
+                                let nt = if t == 4 { 6 } else if t == 6 { 8 } else { 4 }
+                                ptr_w64(st, 40, nt)
+                                let _r = ag_start_engine(st)
+                            } else {
+                                let tp = ptr_r64(st, 48)
+                                let ntp = if tp == 20 { 40 } else if tp == 40 { 70 } else { 20 }
+                                ptr_w64(st, 48, ntp)
+                                ptr_w64(st, 256, 1)
+                            }
+                        }
+                    } else if mx < rx {
+                        // ---- CENTER CHAT & COMPOSER CLICKS ----
+                        let cw = rx - sbw
+                        let mut box_w = cw - 40
+                        if box_w > 660 { box_w = 660 }
+                        let bx = sbw + (cw - box_w) / 2
+                        let by = win_h - 96
+
+                        if my >= by && my <= by + 84 {
+                            let btn_x = bx + box_w - 102
+                            if mx >= btn_x && mx <= btn_x + 90 && my >= by + 50 {
+                                if ptr_r64(st, 24) == 2 {
+                                    // Detener generation!
+                                    let _r = ag_start_engine(st)
+                                    let stp = bytes("Generación detenida")
+                                    ag_set_status(st, &stp)
+                                } else if vec_len(&input_buf) > 0 {
+                                    let mut pcopy = vec_new()
+                                    append_vec(&mut pcopy, &input_buf)
+                                    vec_clear(&mut input_buf)
+                                    ag_submit_prompt(st, &pcopy, &mut url_bar)
+                                }
+                            } else {
+                                ptr_w64(st, 168, 0) // focus composer
+                                ptr_w64(st, 256, 1)
+                            }
+                        } else if ptr_r64(st, 264) == 0 {
+                            // Starter prompt card clicks!
+                            let cx = sbw + cw / 2
+                            let vp_y0 = 48
+                            let vp_y1 = win_h - 106
+                            let mut top_y = vp_y0 + (vp_y1 - vp_y0) / 2 - 140
+                            if top_y < vp_y0 + 36 { top_y = vp_y0 + 36 }
+                            let mut card_w = (cw - 72) / 2
+                            if card_w > 290 { card_w = 290 }
+                            let gx0 = cx - (card_w * 2 + 16) / 2
+                            let gy0 = top_y + 144
+                            for ci in 0..4 {
+                                let rx_c = gx0 + (ci % 2) * (card_w + 16)
+                                let ry_c = gy0 + (ci / 2) * 78
+                                if mx >= rx_c && mx <= rx_c + card_w && my >= ry_c && my <= ry_c + 66 {
+                                    if ci == 0 { let s0 = bytes("¿De qué está compuesta la bebida Monster Energy?") ag_submit_prompt(st, &s0, &mut url_bar) }
+                                    else if ci == 1 { let s1 = bytes("Analiza los archivos de este proyecto y explica su arquitectura") ag_submit_prompt(st, &s1, &mut url_bar) }
+                                    else if ci == 2 { let s2 = bytes("Escribe una función rápida de Fibonacci en lenguaje punk y explícala") ag_submit_prompt(st, &s2, &mut url_bar) }
+                                    else { let s3 = bytes("Ejecuta un diagnóstico rápido de CPU y RAM de este ordenador") ag_submit_prompt(st, &s3, &mut url_bar) }
+                                    break
+                                }
+                            }
+                        }
+                    } else {
+                        // ---- RIGHT PANEL CLICKS ----
+                        if my >= 48 && my <= 88 {
+                            let tw = (rpw - 2) / 3
+                            let ti = (mx - rx) / tw
+                            if ti >= 0 && ti < 3 {
+                                ptr_w64(st, 160, ti)
+                                ptr_w64(st, 256, 1)
+                            }
+                        } else {
+                            let tab = ptr_r64(st, 160)
+                            if tab == 0 {
+                                // Browser toolbar
+                                let uw = rpw - 166
+                                if my >= 94 && my <= 126 {
+                                    if mx >= rx + 12 && mx <= rx + 12 + uw {
+                                        ptr_w64(st, 168, 1) // focus URL bar
+                                        ptr_w64(st, 256, 1)
+                                    } else if mx >= rx + 16 + uw && mx <= rx + 54 + uw {
+                                        ui_browse_now(st, &mut url_bar)
+                                    } else if mx >= rx + 60 + uw && mx <= rx + 154 + uw {
+                                        // "Enviar a IA": inject current browser page into AI chat!
+                                        let bl = ptr_r64(st, 472)
+                                        if bl > 0 {
+                                            let mut p = bytes("[Fuente web abierta en Navegador]: ")
+                                            let cap = if bl > 480 { 480 } else { bl }
+                                            ag_append_ptr_to_vec(ptr_r64(st, 464), cap, &mut p)
+                                            let m2 = bytes("\nResume los puntos clave de esta página web en español.")
+                                            append_vec(&mut p, &m2)
+                                            let ut = bytes("Tú")
+                                            let ub = bytes("Resume la página abierta en el Navegador integrado")
+                                            let _u = ag_add_msg(st, 0, &ut, &ub)
+                                            ag_send_turn(st, &p)
+                                        }
+                                    }
+                                } else if my >= 130 && my <= 156 {
+                                    // Quick bookmarks
+                                    let bi = (mx - (rx + 12)) / 114
+                                    if bi >= 0 && bi < 3 {
+                                        vec_clear(&mut url_bar)
+                                        if bi == 0 { let u0 = bytes("https://es.wikipedia.org/wiki/Inteligencia_artificial") append_vec(&mut url_bar, &u0) }
+                                        else if bi == 1 { let u1 = bytes("https://news.ycombinator.com") append_vec(&mut url_bar, &u1) }
+                                        else { let u2 = bytes("https://github.com/punklang-dev/punk") append_vec(&mut url_bar, &u2) }
+                                        ui_browse_now(st, &mut url_bar)
+                                    }
+                                } else if my >= 164 && my <= win_h - 28 {
+                                    // Clickable links inside Browser!
+                                    let nh = vec_len(&link_hits) / 4
+                                    let lbuf = ptr_r64(st, 480)
+                                    for hi in 0..nh {
+                                        let y0 = vec_get(&link_hits, hi * 4)
+                                        let y1 = vec_get(&link_hits, hi * 4 + 1)
+                                        if my >= y0 && my <= y1 {
+                                            let uo = vec_get(&link_hits, hi * 4 + 2)
+                                            let ul = vec_get(&link_hits, hi * 4 + 3)
+                                            vec_clear(&mut url_bar)
+                                            ag_append_ptr_to_vec(lbuf + uo, ul, &mut url_bar)
+                                            ui_browse_now(st, &mut url_bar)
+                                            break
+                                        }
+                                    }
+                                }
+                            } else if tab == 1 {
+                                // Editor buttons: Guardar | Ejecutar | Al Chat
+                                if my >= 94 && my <= 126 {
+                                    if mx >= win_w - 252 && mx <= win_w - 178 {
+                                        ag_save_editor(st)
+                                    } else if mx >= win_w - 172 && mx <= win_w - 94 {
+                                        // Compile & Run current file in Terminal!
+                                        let epl = ptr_r64(st, 392)
+                                        if epl > 0 {
+                                            ag_save_editor(st)
+                                            let mut cmd = bytes("../punk '")
+                                            ag_append_ptr_to_vec(ptr_r64(st, 384), epl, &mut cmd)
+                                            let s2 = bytes("' /tmp/punk_studio_run && /tmp/punk_studio_run")
+                                            append_vec(&mut cmd, &s2)
+                                            ag_run_terminal_cmd(st, &cmd)
+                                        }
+                                    } else if mx >= win_w - 88 && mx <= win_w - 12 {
+                                        // "Al Chat": send open file snippet to AI!
+                                        let el = ptr_r64(st, 376)
+                                        if el > 0 {
+                                            let mut p = bytes("[Archivo local del proyecto]:\n")
+                                            let cap = if el > 520 { 520 } else { el }
+                                            ag_append_ptr_to_vec(ptr_r64(st, 368), cap, &mut p)
+                                            let m2 = bytes("\nAnaliza este código y dime qué hace o cómo mejorarlo.")
+                                            append_vec(&mut p, &m2)
+                                            let ut = bytes("Tú")
+                                            let ub = bytes("Analiza el archivo abierto en el Editor")
+                                            let _u = ag_add_msg(st, 0, &ut, &ub)
+                                            ag_send_turn(st, &p)
+                                        }
+                                    }
+                                } else if my >= 134 {
+                                    ptr_w64(st, 168, 2) // focus Editor
+                                    ptr_w64(st, 256, 1)
+                                }
+                            } else {
+                                // Terminal input focus or Run button
+                                if my >= win_h - 46 {
+                                    if mx >= win_w - 78 && vec_len(&term_in) > 0 {
+                                        let mut c = vec_new()
+                                        append_vec(&mut c, &term_in)
+                                        vec_clear(&mut term_in)
+                                        ag_run_terminal_cmd(st, &c)
+                                    } else {
+                                        ptr_w64(st, 168, 3) // focus Terminal input
+                                        ptr_w64(st, 256, 1)
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+            } else if etype == 2 {
+                // KeyPress
+                let kc = vec_get(&ev, 1)
+                let state = xr_u16_le(&ev, 28)
+                let cp = ui_keycode_to_cp(kc, state)
+                let foc = ptr_r64(st, 168)
+
+                if cp == 27 {
+                    // Escape quits cleanly
+                    running = 0
+                    break
+                }
+                if foc == 0 {
+                    // Chat Composer input
+                    if cp == 13 && vec_len(&input_buf) > 0 && ptr_r64(st, 24) != 2 {
+                        let mut pcopy = vec_new()
+                        append_vec(&mut pcopy, &input_buf)
+                        vec_clear(&mut input_buf)
+                        ag_submit_prompt(st, &pcopy, &mut url_bar)
+                    } else if cp == 8 {
+                        ui_utf8_backspace(&mut input_buf)
+                        ptr_w64(st, 256, 1)
+                    } else if cp == 1003 {
+                        ptr_w64(st, 184, 0)
+                        let ns = ptr_r64(st, 176) - 240
+                        let nsc = if ns < 0 { 0 } else { ns }
+                        ptr_w64(st, 176, nsc)
+                        ptr_w64(st, 256, 1)
+                    } else if cp == 1004 {
+                        ptr_w64(st, 184, 0)
+                        ptr_w64(st, 176, ptr_r64(st, 176) + 240)
+                        ptr_w64(st, 256, 1)
+                    } else if cp >= 32 && cp <= 255 && vec_len(&input_buf) < 400 {
+                        web_push_utf8(&mut input_buf, cp)
+                        blink_on = 1
+                        ptr_w64(st, 256, 1)
+                    }
+                } else if foc == 1 {
+                    // Browser URL bar input
+                    if cp == 13 {
+                        ptr_w64(st, 168, 0)
+                        ui_browse_now(st, &mut url_bar)
+                    } else if cp == 8 {
+                        ui_utf8_backspace(&mut url_bar)
+                        ptr_w64(st, 256, 1)
+                    } else if cp >= 32 && cp <= 126 && vec_len(&url_bar) < 220 {
+                        vec_push(&mut url_bar, cp)
+                        blink_on = 1
+                        ptr_w64(st, 256, 1)
+                    }
+                } else if foc == 2 {
+                    // Code Editor append/backspace live editing
+                    let eb = ptr_r64(st, 368)
+                    let el = ptr_r64(st, 376)
+                    if cp == 8 && el > 0 {
+                        ptr_w64(st, 376, el - 1)
+                        ptr_w64(st, 240, 1)
+                        ptr_w64(st, 256, 1)
+                    } else if cp == 13 && el < 250000 {
+                        ptr_w8(eb, el, 10)
+                        ptr_w64(st, 376, el + 1)
+                        ptr_w64(st, 240, 1)
+                        ptr_w64(st, 256, 1)
+                    } else if cp == 9 && el + 4 < 250000 {
+                        for _ in 0..4 { ptr_w8(eb, ptr_r64(st, 376), 32) ptr_w64(st, 376, ptr_r64(st, 376) + 1) }
+                        ptr_w64(st, 240, 1)
+                        ptr_w64(st, 256, 1)
+                    } else if cp >= 32 && cp <= 126 && el < 250000 {
+                        ptr_w8(eb, el, cp)
+                        ptr_w64(st, 376, el + 1)
+                        ptr_w64(st, 240, 1)
+                        ptr_w64(st, 256, 1)
+                    }
+                } else if foc == 3 {
+                    // Terminal command input
+                    if cp == 13 && vec_len(&term_in) > 0 {
+                        let mut c = vec_new()
+                        append_vec(&mut c, &term_in)
+                        vec_clear(&mut term_in)
+                        ag_run_terminal_cmd(st, &c)
+                    } else if cp == 8 {
+                        ui_utf8_backspace(&mut term_in)
+                        ptr_w64(st, 256, 1)
+                    } else if cp >= 32 && cp <= 126 && vec_len(&term_in) < 220 {
+                        vec_push(&mut term_in, cp)
+                        blink_on = 1
+                        ptr_w64(st, 256, 1)
+                    }
+                }
+            }
+        }
+    }
+
+    ag_stop_engine(st)
+    if ptr_r64(st, 120) > 0 { let _k = ml_kill_pid(ptr_r64(st, 120), 15) }
+    sys_close(xfd)
+    return 0
+}

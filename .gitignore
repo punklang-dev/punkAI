@@ -1,8 +1,8 @@
 punkai
 punkai2
+punkai_studio
 quantize
-studio_gen
-studio/
 models/*.bin
 models/*.pq8
 models/*.gguf
+__pycache__/

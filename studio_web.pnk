@@ -1,0 +1,602 @@
+// ============================================================================
+// ai/studio_web.pnk — 100% Native punk TLS 1.3 Web Search & Page Reader
+// Uses ai/net_tls.pnk (X25519 + ChaCha20-Poly1305 + SHA-256 + DNS RFC 1035)
+// ZERO curl, ZERO OpenSSL, ZERO Python, ZERO libc!
+// ============================================================================
+
+fn web_hex_digit(v: i64) -> i64 {
+    let x = v & 15
+    if x < 10 { return 48 + x }
+    return 55 + x
+}
+
+fn web_hex_val(c: i64) -> i64 {
+    if c >= 48 && c <= 57 { return c - 48 }
+    if c >= 65 && c <= 70 { return c - 55 }
+    if c >= 97 && c <= 102 { return c - 87 }
+    return 0
+}
+
+fn web_lower(c: i64) -> i64 {
+    if c >= 65 && c <= 90 { return c + 32 }
+    return c
+}
+
+fn web_url_encode(src: &VecI64, out: &mut VecI64) -> void {
+    let n = vec_len(src)
+    for i in 0..n {
+        let c = vec_get(src, i) & 255
+        if (c >= 65 && c <= 90) || (c >= 97 && c <= 122) || (c >= 48 && c <= 57) || c == 45 || c == 95 || c == 46 || c == 126 {
+            vec_push(out, c)
+        } else if c == 32 {
+            vec_push(out, 37) vec_push(out, 50) vec_push(out, 48)
+        } else {
+            vec_push(out, 37)
+            vec_push(out, web_hex_digit(c >> 4))
+            vec_push(out, web_hex_digit(c & 15))
+        }
+    }
+}
+
+fn web_push_utf8(out: &mut VecI64, cp: i64) -> void {
+    if cp < 128 {
+        vec_push(out, cp)
+    } else if cp < 2048 {
+        vec_push(out, 192 | ((cp >> 6) & 31))
+        vec_push(out, 128 | (cp & 63))
+    } else if cp < 65536 {
+        vec_push(out, 224 | ((cp >> 12) & 15))
+        vec_push(out, 128 | ((cp >> 6) & 63))
+        vec_push(out, 128 | (cp & 63))
+    }
+}
+
+// Find substring `pat` in `hay` starting at `from`, returns index or -1
+fn web_find(hay: &VecI64, pat: &VecI64, from: i64) -> i64 {
+    let hn = vec_len(hay)
+    let pn = vec_len(pat)
+    if pn == 0 || from < 0 || from + pn > hn { return -1 }
+    let p0 = vec_get(pat, 0)
+    let lim = hn - pn
+    let mut i = from
+    while i <= lim {
+        if vec_get(hay, i) == p0 {
+            let mut ok = 1
+            let mut j = 1
+            while j < pn {
+                if vec_get(hay, i + j) != vec_get(pat, j) { ok = 0  break }
+                j += 1
+            }
+            if ok == 1 { return i }
+        }
+        i += 1
+    }
+    return -1
+}
+
+// Case-insensitive substring search
+fn web_find_ci(hay: &VecI64, pat: &VecI64, from: i64) -> i64 {
+    let hn = vec_len(hay)
+    let pn = vec_len(pat)
+    if pn == 0 || from < 0 || from + pn > hn { return -1 }
+    let p0 = web_lower(vec_get(pat, 0))
+    let lim = hn - pn
+    let mut i = from
+    while i <= lim {
+        if web_lower(vec_get(hay, i)) == p0 {
+            let mut ok = 1
+            let mut j = 1
+            while j < pn {
+                if web_lower(vec_get(hay, i + j)) != web_lower(vec_get(pat, j)) { ok = 0  break }
+                j += 1
+            }
+            if ok == 1 { return i }
+        }
+        i += 1
+    }
+    return -1
+}
+
+// Extract JSON string field `"key":"value"` starting at `from`, unescaping \uXXXX and \n!
+// Strips embedded <span ...> HTML tags. Returns next index after closing quote, or -1.
+fn web_json_field(json: &VecI64, key: &VecI64, from: i64, out: &mut VecI64) -> i64 {
+    let mut pat = vec_new()
+    vec_push(&mut pat, 34)
+    append_vec(&mut pat, key)
+    vec_push(&mut pat, 34)
+    vec_push(&mut pat, 58)
+    vec_push(&mut pat, 34)
+    let p = web_find(json, &pat, from)
+    if p < 0 { return -1 }
+    let mut i = p + vec_len(&pat)
+    let n = vec_len(json)
+    let mut in_tag = 0
+    while i < n {
+        let c = vec_get(json, i)
+        if c == 34 { return i + 1 }
+        if c == 92 && i + 1 < n {
+            let nxt = vec_get(json, i + 1)
+            if nxt == 110 {
+                if in_tag == 0 { vec_push(out, 10) }
+                i += 2
+                continue
+            } else if nxt == 116 {
+                if in_tag == 0 { vec_push(out, 32) }
+                i += 2
+                continue
+            } else if nxt == 117 && i + 5 < n {
+                let cp = (web_hex_val(vec_get(json, i + 2)) << 12) |
+                         (web_hex_val(vec_get(json, i + 3)) << 8) |
+                         (web_hex_val(vec_get(json, i + 4)) << 4) |
+                         web_hex_val(vec_get(json, i + 5))
+                if cp == 60 { in_tag = 1 }
+                else if cp == 62 { in_tag = 0 }
+                else if in_tag == 0 { web_push_utf8(out, cp) }
+                i += 6
+                continue
+            } else {
+                if in_tag == 0 { vec_push(out, nxt) }
+                i += 2
+                continue
+            }
+        }
+        if c == 60 { in_tag = 1 }
+        else if c == 62 { in_tag = 0 }
+        else if in_tag == 0 { vec_push(out, c) }
+        i += 1
+    }
+    return i
+}
+
+// Check if word slice [s..e) in q is a Spanish conversational filler stopword
+fn web_is_stopword(q: &VecI64, s: i64, e: i64) -> i64 {
+    let wlen = e - s
+    if wlen <= 2 { return 1 }
+    let mut h = 17
+    let mut i = s
+    while i < e { h = (h * 131 + web_lower(vec_get(q, i))) % 1000000007  i += 1 }
+    // Common Spanish conversational filler words (exact punk_hash verified!)
+    if h == 40172168 { return 1 }   // que
+    if h == 40083757 { return 1 }   // las
+    if h == 40085591 { return 1 }   // los
+    if h == 40239891 { return 1 }   // una
+    if h == 40239905 { return 1 }   // uno
+    if h == 39946986 { return 1 }   // del
+    if h == 39931137 { return 1 }   // con
+    if h == 40154234 { return 1 }   // por
+    if h == 259964462 { return 1 }  // para
+    if h == 230978892 { return 1 }  // como
+    if h == 231080283 { return 1 }  // cual
+    if h == 233124007 { return 1 }  // dime
+    if h == 699439788 { return 1 }  // quiero
+    if h == 539141332 { return 1 }  // digas
+    if h == 977324765 { return 1 }  // busca
+    if h == 29543433 { return 1 }   // buscar
+    if h == 130603917 { return 1 }  // internet
+    if h == 970045073 { return 1 }  // sobre
+    if h == 235544621 { return 1 }  // esta
+    if h == 401138611 { return 1 }  // compuesta
+    if h == 401138625 { return 1 }  // compuesto
+    if h == 361504114 { return 1 }  // ingredientes
+    if h == 269093866 { return 1 }  // tipo
+    if h == 394652210 { return 1 }  // quien
+    if h == 895069291 { return 1 }  // tienes
+    if h == 110939179 { return 1 }  // puedes
+    if h == 562889775 { return 1 }  // explicame
+    if h == 279430527 { return 1 }  // bebida
+    if h == 552750384 { return 1 }  // donde
+    if h == 568756341 { return 1 }  // cuando
+    if h == 568722154 { return 1 }  // cuales
+    if h == 568758437 { return 1 }  // cuanto
+    return 0
+}
+
+// Extract clean search keywords from conversational Spanish prompt
+fn web_clean_query(raw: &VecI64, out: &mut VecI64) -> void {
+    vec_clear(out)
+    let n = vec_len(raw)
+    let mut i = 0
+    while i < n {
+        // Skip non-word chars
+        while i < n {
+            let c = vec_get(raw, i)
+            if (c >= 48 && c <= 57) || (c >= 65 && c <= 90) || (c >= 97 && c <= 122) || c >= 128 { break }
+            i += 1
+        }
+        let s = i
+        while i < n {
+            let c = vec_get(raw, i)
+            let is_w = if (c >= 48 && c <= 57) || (c >= 65 && c <= 90) || (c >= 97 && c <= 122) || c >= 128 { 1 } else { 0 }
+            if is_w == 0 { break }
+            i += 1
+        }
+        if i > s && web_is_stopword(raw, s, i) == 0 {
+            if vec_len(out) > 0 { vec_push(out, 32) }
+            let mut k = s
+            while k < i { vec_push(out, vec_get(raw, k))  k += 1 }
+            if vec_len(out) >= 60 { break }
+        }
+    }
+    if vec_len(out) < 2 {
+        for k in 0..n {
+            let c = vec_get(raw, k)
+            if c >= 32 && c != 63 && c != 33 { vec_push(out, c) }
+            if vec_len(out) >= 60 { break }
+        }
+    }
+}
+
+// Decode common HTML entities into UTF-8 bytes
+fn web_decode_entity(html: &VecI64, pos: i64, out: &mut VecI64) -> i64 {
+    let n = vec_len(html)
+    let mut end = pos + 1
+    while end < n && end < pos + 10 && vec_get(html, end) != 59 { end += 1 }
+    if end >= n || vec_get(html, end) != 59 {
+        vec_push(out, 38)
+        return pos + 1
+    }
+    let mut h = 17
+    let mut k = pos + 1
+    while k < end { h = (h * 131 + vec_get(html, k)) % 1000000007  k += 1 }
+    if vec_get(html, pos + 1) == 35 {
+        // Numeric entity &#NNN; or &#xHH;
+        let mut cp = 0
+        if pos + 2 < end && (vec_get(html, pos + 2) == 120 || vec_get(html, pos + 2) == 88) {
+            let mut j = pos + 3
+            while j < end { cp = (cp << 4) | web_hex_val(vec_get(html, j))  j += 1 }
+        } else {
+            let mut j = pos + 2
+            while j < end {
+                let d = vec_get(html, j) - 48
+                if d >= 0 && d <= 9 { cp = cp * 10 + d }
+                j += 1
+            }
+        }
+        if cp >= 32 && cp < 65535 { web_push_utf8(out, cp) }
+        return end + 1
+    }
+    if h == 39896555 { vec_push(out, 38) }           // amp
+    else if h == 306001 { vec_push(out, 60) }        // lt
+    else if h == 305346 { vec_push(out, 62) }        // gt
+    else if h == 262555399 { vec_push(out, 34) }     // quot
+    else if h == 255485587 { vec_push(out, 32) }     // nbsp
+    else if h == 226500137 { vec_push(out, 39) }     // apos
+    else if h == 524397595 { web_push_utf8(out, 225) } // aacute
+    else if h == 842355121 { web_push_utf8(out, 233) } // eacute
+    else if h == 160312640 { web_push_utf8(out, 237) } // iacute
+    else if h == 637248929 { web_push_utf8(out, 243) } // oacute
+    else if h == 114185211 { web_push_utf8(out, 250) } // uacute
+    else if h == 666590009 { web_push_utf8(out, 241) } // ntilde
+    else { vec_push(out, 32) }
+    return end + 1
+}
+
+// Parse any HTML document into clean readable Markdown-like text + clickable links!
+// Links stored as "TITLE\tURL\n" lines inside `links_out`.
+fn web_parse_html(html: &VecI64, base_url: &VecI64, title_out: &mut VecI64, body_out: &mut VecI64, links_out: &mut VecI64) -> void {
+    vec_clear(title_out)
+    vec_clear(body_out)
+    vec_clear(links_out)
+    let n = vec_len(html)
+    // Extract <title>...</title>
+    let t_open = bytes("<title")
+    let t_close = bytes("</title>")
+    let tp = web_find_ci(html, &t_open, 0)
+    if tp >= 0 {
+        let mut s = tp + 6
+        while s < n && vec_get(html, s) != 62 { s += 1 }
+        s += 1
+        let te = web_find_ci(html, &t_close, s)
+        if te > s {
+            let mut k = s
+            while k < te && vec_len(title_out) < 96 {
+                let c = vec_get(html, k)
+                if c == 38 { k = web_decode_entity(html, k, title_out) }
+                else if c == 10 || c == 13 || c == 9 { vec_push(title_out, 32) k += 1 }
+                else { vec_push(title_out, c) k += 1 }
+            }
+        }
+    }
+    if vec_len(title_out) == 0 { append_vec(title_out, base_url) }
+
+    // Extract base origin (https://host) for resolving relative hrefs
+    let mut origin = vec_new()
+    let mut sl_cnt = 0
+    for k in 0..vec_len(base_url) {
+        let c = vec_get(base_url, k)
+        if c == 47 { sl_cnt += 1  if sl_cnt == 3 { break } }
+        vec_push(&mut origin, c)
+    }
+
+    // Stream tags and readable text
+    let mut i = 0
+    let mut skip_depth = 0
+    let mut last_sp = 1
+    let mut last_nl = 2
+    let mut in_a = 0
+    let mut cur_href = vec_new()
+    let mut cur_atext = vec_new()
+    let mut link_cnt = 0
+
+    while i < n && vec_len(body_out) < 12000 {
+        let c = vec_get(html, i)
+        if c == 60 {
+            // Find '>'
+            let mut end = i + 1
+            while end < n && vec_get(html, end) != 62 { end += 1 }
+            // Read tag name
+            let mut ts = i + 1
+            let mut closing = 0
+            if ts < end && vec_get(html, ts) == 47 { closing = 1  ts += 1 }
+            let mut te = ts
+            while te < end && vec_get(html, te) != 32 && vec_get(html, te) != 9 && vec_get(html, te) != 10 && vec_get(html, te) != 47 {
+                te += 1
+            }
+            let mut th = 17
+            let mut k = ts
+            while k < te { th = (th * 131 + web_lower(vec_get(html, k))) % 1000000007  k += 1 }
+
+            // script / style / svg / noscript / head
+            if th == 577721214 || th == 981679445 || th == 40206623 || th == 961471107 || th == 242046154 {
+                if closing == 0 { skip_depth += 1 }
+                else if skip_depth > 0 { skip_depth -= 1 }
+            } else if skip_depth == 0 {
+                // Block breaks: p(2339), div(39947520), br(304689), li(305990), tr(307047), h1..h3
+                if th == 2339 || th == 39947520 || th == 304689 || th == 305990 || th == 307047 || th == 305410 || th == 305411 || th == 305412 {
+                    if last_nl == 0 && vec_len(body_out) > 0 {
+                        vec_push(body_out, 10)
+                        last_nl = 1
+                        last_sp = 1
+                    }
+                    if closing == 0 && (th == 305410 || th == 305411 || th == 305412) {
+                        vec_push(body_out, 35) vec_push(body_out, 35) vec_push(body_out, 32)
+                        last_sp = 1
+                    }
+                    if closing == 0 && th == 305990 {
+                        vec_push(body_out, 45) vec_push(body_out, 32)
+                        last_sp = 1
+                    }
+                }
+                // <a href="...">
+                if th == 2324 {
+                    if closing == 0 && link_cnt < 18 {
+                        vec_clear(&mut cur_href)
+                        vec_clear(&mut cur_atext)
+                        // Scan for href=
+                        let mut k = te
+                        while k + 6 < end {
+                            if web_lower(vec_get(html, k)) == 104 && web_lower(vec_get(html, k + 1)) == 114 && web_lower(vec_get(html, k + 2)) == 101 && web_lower(vec_get(html, k + 3)) == 102 && vec_get(html, k + 4) == 61 {
+                                let mut q = k + 5
+                                let qt = vec_get(html, q)
+                                if qt == 34 || qt == 39 { q += 1 }
+                                while q < end && vec_get(html, q) != qt && vec_get(html, q) != 32 {
+                                    vec_push(&mut cur_href, vec_get(html, q))
+                                    q += 1
+                                }
+                                break
+                            }
+                            k += 1
+                        }
+                        if vec_len(&cur_href) > 1 { in_a = 1 }
+                    } else if closing == 1 && in_a == 1 {
+                        in_a = 0
+                        if vec_len(&cur_atext) >= 3 && vec_len(&cur_href) >= 2 && vec_get(&cur_href, 0) != 35 {
+                            // Keep http(s):// or /relative links
+                            let h0 = vec_get(&cur_href, 0)
+                            if h0 == 104 || h0 == 47 {
+                                append_vec(links_out, &cur_atext)
+                                vec_push(links_out, 9) // '\t'
+                                let is_proto_rel = if vec_len(&cur_href) > 1 && vec_get(&cur_href, 1) == 47 { 1 } else { 0 }
+                                if h0 == 47 && is_proto_rel == 0 {
+                                    append_vec(links_out, &origin)
+                                } else if h0 == 47 {
+                                    let pfx = bytes("https:")
+                                    append_vec(links_out, &pfx)
+                                }
+                                append_vec(links_out, &cur_href)
+                                vec_push(links_out, 10)
+                                link_cnt += 1
+                            }
+                        }
+                    }
+                }
+            }
+            i = end + 1
+            continue
+        }
+        if skip_depth == 0 {
+            if c == 38 {
+                let mut tmp = vec_new()
+                i = web_decode_entity(html, i, &mut tmp)
+                for k in 0..vec_len(&tmp) {
+                    let ch = vec_get(&tmp, k)
+                    vec_push(body_out, ch)
+                    if in_a == 1 && vec_len(&cur_atext) < 64 { vec_push(&mut cur_atext, ch) }
+                }
+                last_sp = 0
+                last_nl = 0
+                continue
+            }
+            if c == 32 || c == 9 || c == 10 || c == 13 {
+                if last_sp == 0 {
+                    vec_push(body_out, 32)
+                    if in_a == 1 && vec_len(&cur_atext) > 0 && vec_len(&cur_atext) < 64 { vec_push(&mut cur_atext, 32) }
+                    last_sp = 1
+                }
+            } else if c >= 32 {
+                vec_push(body_out, c)
+                if in_a == 1 && vec_len(&cur_atext) < 64 { vec_push(&mut cur_atext, c) }
+                last_sp = 0
+                last_nl = 0
+            }
+        }
+        i += 1
+    }
+}
+
+// Fetch any URL natively over TLS 1.3 and populate Browser view!
+fn web_browse_live(url: &VecI64, title_out: &mut VecI64, body_out: &mut VecI64, links_out: &mut VecI64) -> i64 {
+    let mut raw = vec_new()
+    let r = punk_fetch_url(url, &mut raw)
+    if r <= 0 {
+        vec_clear(title_out)
+        vec_clear(body_out)
+        vec_clear(links_out)
+        let t = bytes("Error de conexión TLS 1.3")
+        append_vec(title_out, &t)
+        let b = bytes("No se pudo descargar la página solicitada mediante TLS 1.3 nativo. Verifica la URL o tu conexión a Internet.")
+        append_vec(body_out, &b)
+        return r
+    }
+    web_parse_html(&raw, url, title_out, body_out, links_out)
+    return r
+}
+
+// Live Internet Search via 100% Native TLS 1.3 (Wikipedia ES -> Wikipedia EN fallback)!
+// Outputs:
+//   - rag_out: compact ~520-byte factual context for fast punkai2 prefill
+//   - page_title, page_url, page_body, links_out: full rich page for the Native Browser panel!
+fn web_search_live(query: &VecI64, rag_out: &mut VecI64, page_title: &mut VecI64, page_url: &mut VecI64, page_body: &mut VecI64, links_out: &mut VecI64) -> i64 {
+    vec_clear(rag_out)
+    vec_clear(page_title)
+    vec_clear(page_url)
+    vec_clear(page_body)
+    vec_clear(links_out)
+
+    let mut clean_q = vec_new()
+    web_clean_query(query, &mut clean_q)
+    let mut enc_q = vec_new()
+    web_url_encode(&clean_q, &mut enc_q)
+
+    let mut lang_en = 0
+    let mut jbody = vec_new()
+    let mut url = bytes("https://es.wikipedia.org/w/api.php?action=query&list=search&srsearch=")
+    append_vec(&mut url, &enc_q)
+    let tail = bytes("&srlimit=4&format=json")
+    append_vec(&mut url, &tail)
+    let mut r = punk_fetch_url(&url, &mut jbody)
+
+    let k_title = bytes("title")
+    let k_snip = bytes("snippet")
+    let mut top_title = vec_new()
+    let mut pos = web_json_field(&jbody, &k_title, 0, &mut top_title)
+
+    // Fallback to English Wikipedia if Spanish returned 0 hits
+    if r <= 0 || pos < 0 || vec_len(&top_title) == 0 {
+        lang_en = 1
+        vec_clear(&mut jbody)
+        vec_clear(&mut top_title)
+        let mut url2 = bytes("https://en.wikipedia.org/w/api.php?action=query&list=search&srsearch=")
+        append_vec(&mut url2, &enc_q)
+        append_vec(&mut url2, &tail)
+        r = punk_fetch_url(&url2, &mut jbody)
+        pos = web_json_field(&jbody, &k_title, 0, &mut top_title)
+    }
+
+    if r <= 0 || pos < 0 || vec_len(&top_title) == 0 {
+        let nf = bytes("Sin resultados directos en Wikipedia para esta consulta.")
+        append_vec(page_title, &clean_q)
+        append_vec(page_body, &nf)
+        return 0
+    }
+
+    // Collect top 4 search hits as clickable links + fallback snippet
+    let mut hits = 0
+    let mut scan = 0
+    let mut first_snip = vec_new()
+    while hits < 4 {
+        let mut ht = vec_new()
+        let p1 = web_json_field(&jbody, &k_title, scan, &mut ht)
+        if p1 < 0 || vec_len(&ht) == 0 { break }
+        let mut hs = vec_new()
+        let p2 = web_json_field(&jbody, &k_snip, p1, &mut hs)
+        if hits == 0 { append_vec(&mut first_snip, &hs) }
+        // Build wiki URL for clickable link
+        let mut wurl = vec_new()
+        if lang_en == 0 {
+            let wp1 = bytes("https://es.wikipedia.org/wiki/")
+            append_vec(&mut wurl, &wp1)
+        } else {
+            let wp2 = bytes("https://en.wikipedia.org/wiki/")
+            append_vec(&mut wurl, &wp2)
+        }
+        for k in 0..vec_len(&ht) {
+            let c = vec_get(&ht, k)
+            if c == 32 { vec_push(&mut wurl, 95) }
+            else if (c >= 65 && c <= 90) || (c >= 97 && c <= 122) || (c >= 48 && c <= 57) || c == 45 || c == 95 || c == 46 {
+                vec_push(&mut wurl, c)
+            } else {
+                vec_push(&mut wurl, 37)
+                vec_push(&mut wurl, web_hex_digit((c >> 4) & 15))
+                vec_push(&mut wurl, web_hex_digit(c & 15))
+            }
+        }
+        if hits == 0 { append_vec(page_url, &wurl) }
+        append_vec(links_out, &ht)
+        vec_push(links_out, 9)
+        append_vec(links_out, &wurl)
+        vec_push(links_out, 10)
+        hits += 1
+        if p2 > p1 { scan = p2 } else { scan = p1 }
+    }
+
+    // Now fetch full clean plaintext extract of the #1 Wikipedia article!
+    let mut enc_t = vec_new()
+    web_url_encode(&top_title, &mut enc_t)
+    let mut eurl = vec_new()
+    if lang_en == 0 {
+        let e1 = bytes("https://es.wikipedia.org/w/api.php?action=query&prop=extracts&exintro=1&explaintext=1&exchars=1800&titles=")
+        append_vec(&mut eurl, &e1)
+    } else {
+        let e2 = bytes("https://en.wikipedia.org/w/api.php?action=query&prop=extracts&exintro=1&explaintext=1&exchars=1800&titles=")
+        append_vec(&mut eurl, &e2)
+    }
+    append_vec(&mut eurl, &enc_t)
+    let fjson = bytes("&format=json")
+    append_vec(&mut eurl, &fjson)
+
+    let mut ej = vec_new()
+    let er = punk_fetch_url(&eurl, &mut ej)
+    let k_ext = bytes("extract")
+    let mut ext = vec_new()
+    if er > 0 {
+        let _ep = web_json_field(&ej, &k_ext, 0, &mut ext)
+    }
+
+    append_vec(page_title, &top_title)
+    if vec_len(&ext) > 40 {
+        append_vec(page_body, &ext)
+    } else {
+        append_vec(page_body, &first_snip)
+    }
+
+    // Build compact RAG context (<= 520 bytes) so 3B prefill stays fast!
+    let hdr = bytes("[Fuente web verificada: ")
+    append_vec(rag_out, &hdr)
+    append_vec(rag_out, &top_title)
+    let mid = bytes("] ")
+    append_vec(rag_out, &mid)
+    let bsrc = if vec_len(&ext) > 40 { 1 } else { 0 }
+    if bsrc == 1 {
+        let mut cap = vec_len(&ext)
+        if cap > 480 { cap = 480 }
+        while cap > 0 && (vec_get(&ext, cap - 1) & 192) == 128 { cap -= 1 }
+        if cap > 0 && vec_get(&ext, cap - 1) >= 192 { cap -= 1 }
+        for k in 0..cap {
+            let c = vec_get(&ext, k)
+            let outc = if c == 10 || c == 13 { 32 } else { c }
+            vec_push(rag_out, outc)
+        }
+    } else {
+        let mut cap = vec_len(&first_snip)
+        if cap > 480 { cap = 480 }
+        while cap > 0 && (vec_get(&first_snip, cap - 1) & 192) == 128 { cap -= 1 }
+        if cap > 0 && vec_get(&first_snip, cap - 1) >= 192 { cap -= 1 }
+        for k in 0..cap {
+            let c = vec_get(&first_snip, k)
+            let outc = if c == 10 || c == 13 { 32 } else { c }
+            vec_push(rag_out, outc)
+        }
+    }
+    return hits
+}

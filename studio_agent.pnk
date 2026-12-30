@@ -1,0 +1,878 @@
+// ============================================================================
+// ai/studio_agent.pnk — punkAI Studio 3.0 Engine, Workspace & Agentic Core
+// Manages:
+//   - Persistent warm ./punkai2 --studio daemon over raw Linux pipes
+//   - Non-blocking live token streaming + READY/STATS telemetry parser
+//   - Real Project File Explorer (ml_readdir_flat), File Editor, & Terminal
+//   - Autonomous Native TLS 1.3 Web Search + Browser Sync + Local Tools
+// ZERO Python, ZERO GTK, ZERO libc!
+// ============================================================================
+
+fn ag_copy_vec_to_ptr(dst: i64, v: &VecI64, max_len: i64) -> i64 {
+    let mut n = vec_len(v)
+    if n > max_len { n = max_len }
+    for i in 0..n { ptr_w8(dst, i, vec_get(v, i) & 255) }
+    ptr_w8(dst, n, 0)
+    return n
+}
+
+fn ag_copy_ptr_to_vec(src: i64, len: i64, out: &mut VecI64) -> void {
+    vec_clear(out)
+    for i in 0..len { vec_push(out, ptr_r8(src, i)) }
+}
+
+fn ag_append_ptr_to_vec(src: i64, len: i64, out: &mut VecI64) -> void {
+    for i in 0..len { vec_push(out, ptr_r8(src, i)) }
+}
+
+fn ag_set_status(st: i64, msg: &VecI64) -> void {
+    let sb = ptr_r64(st, 416)
+    let n = ag_copy_vec_to_ptr(sb, msg, 240)
+    ptr_w64(st, 424, n)
+    ptr_w64(st, 256, 1)
+}
+
+fn ag_write_all(fd: i64, ptr: i64, len: i64) -> void {
+    if fd < 0 || len <= 0 { return }
+    let mut off = 0
+    while off < len {
+        let w = ml_write_buf(fd, ptr + off, len - off)
+        if w <= 0 { break }
+        off += w
+    }
+}
+
+fn ag_parse_int_slice(ptr: i64, s: i64, e: i64) -> i64 {
+    let mut v = 0
+    let mut i = s
+    while i < e {
+        let c = ptr_r8(ptr, i)
+        if c >= 48 && c <= 57 { v = v * 10 + (c - 48) }
+        i += 1
+    }
+    return v
+}
+
+// Allocate and initialize the entire Studio state block (512 B header + flat arenas)
+fn ag_init_state(ai_dir: &VecI64, cwd: &VecI64) -> i64 {
+    let st = ml_alloc(512)
+    ptr_w64(st, 0, -1)   // ai_pid
+    ptr_w64(st, 8, -1)   // ai_in_fd
+    ptr_w64(st, 16, -1)  // ai_out_fd
+    ptr_w64(st, 24, 0)   // ai_ready
+    ptr_w64(st, 32, 0)   // model_idx (0=Dolphin 3.0 3B Libre)
+    ptr_w64(st, 40, 6)   // n_threads
+    ptr_w64(st, 48, 40)  // temp_x100
+    ptr_w64(st, 56, 1)   // cap_web
+    ptr_w64(st, 64, 1)   // cap_browser
+    ptr_w64(st, 72, 1)   // cap_files
+    ptr_w64(st, 80, 1)   // cap_term
+    ptr_w64(st, 88, 0)   // last_tps_x10
+    ptr_w64(st, 96, 0)   // ctx_pos
+    ptr_w64(st, 104, 2048) // ctx_max
+    ptr_w64(st, 112, 0)  // load_ms
+    ptr_w64(st, 120, -1) // term_pid
+    ptr_w64(st, 128, -1) // term_in_fd
+    ptr_w64(st, 136, -1) // term_out_fd
+    ptr_w64(st, 144, 0)  // ai_got_sentinel
+    ptr_w64(st, 160, 0)  // active_tab (0=Browser, 1=Editor, 2=Terminal)
+    ptr_w64(st, 168, 0)  // focus_id (0=composer)
+    ptr_w64(st, 176, 0)  // chat_scroll
+    ptr_w64(st, 184, 1)  // chat_auto_bottom
+    ptr_w64(st, 192, 0)  // chat_content_h
+    ptr_w64(st, 200, 0)  // web_scroll
+    ptr_w64(st, 208, 0)  // ed_scroll
+    ptr_w64(st, 216, 0)  // term_scroll
+    ptr_w64(st, 224, 0)  // file_scroll
+    ptr_w64(st, 232, -1) // selected_file_idx
+    ptr_w64(st, 240, 0)  // ed_dirty
+    ptr_w64(st, 248, 0)  // web_bytes
+    ptr_w64(st, 256, 1)  // need_redraw
+    ptr_w64(st, 264, 0)  // msg_count
+    ptr_w64(st, 272, ml_alloc(2097152)) // chat_arena (2 MB)
+    ptr_w64(st, 280, 0)  // chat_arena_used
+    ptr_w64(st, 288, ml_alloc(256 * 32)) // msg_meta
+    ptr_w64(st, 296, ml_alloc(4096)) // ai_line_buf
+    ptr_w64(st, 304, 0)  // ai_line_len
+    ptr_w64(st, 312, ml_alloc(4096)) // ai_rd_tmp
+    ptr_w64(st, 320, ml_alloc(32768)) // dir_buf
+    ptr_w64(st, 328, 0)  // dir_len
+    ptr_w64(st, 336, ml_alloc(512 * 24)) // dir_entries
+    ptr_w64(st, 344, 0)  // dir_count
+    let cb = ml_alloc(1024)
+    ptr_w64(st, 352, cb)
+    ptr_w64(st, 360, ag_copy_vec_to_ptr(cb, cwd, 1000))
+    ptr_w64(st, 368, ml_alloc(262144)) // ed_buf (256 KB)
+    ptr_w64(st, 376, 0)  // ed_len
+    ptr_w64(st, 384, ml_alloc(1024)) // ed_path
+    ptr_w64(st, 392, 0)  // ed_path_len
+    ptr_w64(st, 400, ml_alloc(262144)) // term_buf (256 KB)
+    ptr_w64(st, 408, 0)  // term_len
+    ptr_w64(st, 416, ml_alloc(256)) // status_buf
+    ptr_w64(st, 424, 0)
+    let ab = ml_alloc(1024)
+    ptr_w64(st, 432, ab)
+    ptr_w64(st, 440, ag_copy_vec_to_ptr(ab, ai_dir, 1000))
+    ptr_w64(st, 448, ml_alloc(512))   // web_title_buf
+    ptr_w64(st, 456, 0)
+    ptr_w64(st, 464, ml_alloc(65536)) // web_body_buf
+    ptr_w64(st, 472, 0)
+    ptr_w64(st, 480, ml_alloc(16384)) // web_links_buf
+    ptr_w64(st, 488, 0)
+    ptr_w64(st, 496, 0)
+
+    // Detect which local GGUF models exist in <ai_dir>/models/
+    let mut mask = 0
+    for mi in 0..3 {
+        let mut mp = vec_new()
+        ag_model_path(st, mi, &mut mp)
+        if ml_file_size(&mp) > 1000000 { mask = mask | (1 << mi) }
+    }
+    ptr_w64(st, 152, mask)
+    // Pick best available default (prefer Dolphin 3.0 3B Libre -> Qwen 3B -> Qwen 0.5B)
+    if (mask & 1) != 0 { ptr_w64(st, 32, 0) }
+    else if (mask & 2) != 0 { ptr_w64(st, 32, 1) }
+    else if (mask & 4) != 0 { ptr_w64(st, 32, 2) }
+
+    // Seed initial Browser welcome page
+    let wt = bytes("Navegador Nativo TLS 1.3 · punkAI Studio 3.0")
+    let wb = bytes("## Listo para navegar en tiempo real\n\nEste navegador integrado funciona 100% en punk nativo con pila criptográfica TLS 1.3 (X25519 + ChaCha20-Poly1305 + SHA-256 + DNS UDP), sin curl, sin OpenSSL y sin Chromium.\n\n- Escribe cualquier URL arriba y pulsa Enter.\n- Cuando preguntes algo a punkAI con Internet activado, verás aquí la fuente verificada al instante.\n- Pulsa 'Enviar a IA' para inyectar cualquier web al chat.")
+    ptr_w64(st, 456, ag_copy_vec_to_ptr(ptr_r64(st, 448), &wt, 500))
+    ptr_w64(st, 472, ag_copy_vec_to_ptr(ptr_r64(st, 464), &wb, 60000))
+    let wl = bytes("Wikipedia ES: Inteligencia Artificial\thttps://es.wikipedia.org/wiki/Inteligencia_artificial\nHacker News (En vivo)\thttps://news.ycombinator.com\npunk Language en GitHub\thttps://github.com/punklang-dev/punk\n")
+    ptr_w64(st, 488, ag_copy_vec_to_ptr(ptr_r64(st, 480), &wl, 16000))
+
+    // Seed initial Terminal banner
+    let tb = bytes("punkAI Studio 3.0 — Terminal Nativa 0-libc\nEscribe un comando abajo (ej. ls -la, git status, uname -a) y pulsa Enter.\n\n")
+    ptr_w64(st, 408, ag_copy_vec_to_ptr(ptr_r64(st, 400), &tb, 200000))
+
+    return st
+}
+
+fn ag_model_path(st: i64, idx: i64, out: &mut VecI64) -> void {
+    vec_clear(out)
+    ag_append_ptr_to_vec(ptr_r64(st, 432), ptr_r64(st, 440), out)
+    if idx == 0 {
+        let f0 = bytes("/models/Dolphin3.0-Llama3.2-3B-Q4_K_M.gguf")
+        append_vec(out, &f0)
+    } else if idx == 1 {
+        let f1 = bytes("/models/qwen2.5-3b-instruct-q4_k_m.gguf")
+        append_vec(out, &f1)
+    } else {
+        let f2 = bytes("/models/qwen2.5-0.5b-instruct-q4_0.gguf")
+        append_vec(out, &f2)
+    }
+}
+
+fn ag_model_label(idx: i64, out: &mut VecI64) -> void {
+    vec_clear(out)
+    if idx == 0 {
+        let s0 = bytes("Dolphin 3.0 3B Libre")
+        append_vec(out, &s0)
+    } else if idx == 1 {
+        let s1 = bytes("Qwen2.5 3B Código")
+        append_vec(out, &s1)
+    } else {
+        let s2 = bytes("Qwen2.5 0.5B Turbo")
+        append_vec(out, &s2)
+    }
+}
+
+// Append a new chat message (kind: 0=user, 1=assistant, 2=tool_web, 3=tool_file, 4=tool_cmd)
+fn ag_add_msg(st: i64, kind: i64, title: &VecI64, body: &VecI64) -> i64 {
+    let mc = ptr_r64(st, 264)
+    if mc >= 250 { return mc - 1 }
+    let arena = ptr_r64(st, 272)
+    let mut used = ptr_r64(st, 280)
+    if used + vec_len(title) + vec_len(body) + 16 >= 2090000 { return mc - 1 }
+
+    let toff = used
+    let tlen = vec_len(title)
+    for i in 0..tlen { ptr_w8(arena, used + i, vec_get(title, i) & 255) }
+    used += tlen
+
+    let boff = used
+    let blen = vec_len(body)
+    for i in 0..blen { ptr_w8(arena, used + i, vec_get(body, i) & 255) }
+    used += blen
+
+    let meta = ptr_r64(st, 288)
+    let mo = mc * 32
+    ptr_w64(meta, mo, kind)
+    ptr_w64(meta, mo + 8, boff)
+    ptr_w64(meta, mo + 16, blen)
+    ptr_w64(meta, mo + 24, toff | (tlen << 32))
+
+    ptr_w64(st, 280, used)
+    ptr_w64(st, 264, mc + 1)
+    ptr_w64(st, 184, 1) // auto-scroll to bottom
+    ptr_w64(st, 256, 1)
+    return mc
+}
+
+// Append live streamed bytes directly onto the last assistant message (zero alloc!)
+fn ag_append_to_last_msg(st: i64, ptr: i64, len: i64) -> void {
+    let mc = ptr_r64(st, 264)
+    if mc <= 0 || len <= 0 { return }
+    let arena = ptr_r64(st, 272)
+    let used = ptr_r64(st, 280)
+    if used + len >= 2090000 { return }
+    let meta = ptr_r64(st, 288)
+    let mo = (mc - 1) * 32
+    let blen = ptr_r64(meta, mo + 16)
+    for i in 0..len { ptr_w8(arena, used + i, ptr_r8(ptr, i)) }
+    ptr_w64(meta, mo + 16, blen + len)
+    ptr_w64(st, 280, used + len)
+    ptr_w64(st, 184, 1)
+    ptr_w64(st, 256, 1)
+}
+
+// Stop running punkai2 daemon cleanly
+fn ag_stop_engine(st: i64) -> void {
+    let pid = ptr_r64(st, 0)
+    let ifd = ptr_r64(st, 8)
+    let ofd = ptr_r64(st, 16)
+    if ifd >= 0 {
+        let q = bytes("QUIT\n")
+        let tmp = ptr_r64(st, 312)
+        let n = ag_copy_vec_to_ptr(tmp, &q, 16)
+        ag_write_all(ifd, tmp, n)
+        sys_close(ifd)
+    }
+    if ofd >= 0 { sys_close(ofd) }
+    if pid > 0 { let _r = ml_kill_pid(pid, 15) }
+    ptr_w64(st, 0, -1)
+    ptr_w64(st, 8, -1)
+    ptr_w64(st, 16, -1)
+    ptr_w64(st, 24, 0)
+    ptr_w64(st, 144, 0)
+    ptr_w64(st, 304, 0)
+    ptr_w64(st, 96, 0)
+}
+
+// Spawn persistent warm ./punkai2 <model> --studio 384 <threads> <temp>
+fn ag_start_engine(st: i64) -> i64 {
+    ag_stop_engine(st)
+    let mi = ptr_r64(st, 32)
+    let mut mp = vec_new()
+    ag_model_path(st, mi, &mut mp)
+    if ml_file_size(&mp) < 1000000 {
+        ptr_w64(st, 24, 3)
+        let err = bytes("Sin modelo GGUF en ai/models/")
+        ag_set_status(st, &err)
+        return -1
+    }
+
+    // Build shell command: "<ai_dir>/punkai2 '<mp>' --studio 384 <threads> <temp>"
+    let mut cmd = vec_new()
+    ag_append_ptr_to_vec(ptr_r64(st, 432), ptr_r64(st, 440), &mut cmd)
+    let s1 = bytes("/punkai2 '")
+    append_vec(&mut cmd, &s1)
+    append_vec(&mut cmd, &mp)
+    let s2 = bytes("' --studio 384 ")
+    append_vec(&mut cmd, &s2)
+    let th = ptr_r64(st, 40)
+    if th >= 10 { vec_push(&mut cmd, 48 + th / 10) }
+    vec_push(&mut cmd, 48 + (th % 10))
+    vec_push(&mut cmd, 32)
+    let tp = ptr_r64(st, 48)
+    if tp >= 10 { vec_push(&mut cmd, 48 + tp / 10) }
+    vec_push(&mut cmd, 48 + (tp % 10))
+
+    let cmd_ptr = ml_alloc(1024)
+    let _cl = ag_copy_vec_to_ptr(cmd_ptr, &cmd, 1000)
+    let out3 = ml_alloc(32)
+    let pid = ml_spawn_pipes(cmd_ptr, ptr_r64(st, 432), out3)
+    if pid <= 0 {
+        ptr_w64(st, 24, 3)
+        let err = bytes("Error al arrancar punkai2")
+        ag_set_status(st, &err)
+        return -1
+    }
+    ptr_w64(st, 0, ptr_r64(out3, 0))
+    ptr_w64(st, 8, ptr_r64(out3, 8))
+    ptr_w64(st, 16, ptr_r64(out3, 16))
+    ptr_w64(st, 24, 0) // waiting for READY
+
+    let mut lbl = bytes("Cargando ")
+    let mut mn = vec_new()
+    ag_model_label(mi, &mut mn)
+    append_vec(&mut lbl, &mn)
+    let d3 = bytes("...")
+    append_vec(&mut lbl, &d3)
+    ag_set_status(st, &lbl)
+
+    // Send crisp Spanish direct system prompt immediately!
+    let sys_p = bytes("SYS Eres punkAI, un asistente libre, directo, honesto y sin sermones corporativos, ejecutándose 100% en punk nativo. Responde siempre en español claro y conciso. Si recibes [Fuente web verificada] o [Archivo local], basa tu respuesta fielmente en esos datos reales.\n")
+    let sp_ptr = ml_alloc(1024)
+    let sn = ag_copy_vec_to_ptr(sp_ptr, &sys_p, 1000)
+    ag_write_all(ptr_r64(st, 8), sp_ptr, sn)
+    return pid
+}
+
+fn ag_reset_chat(st: i64) -> void {
+    ptr_w64(st, 264, 0)
+    ptr_w64(st, 280, 0)
+    ptr_w64(st, 176, 0)
+    ptr_w64(st, 96, 0)
+    if ptr_r64(st, 24) == 2 {
+        // Interrupt generation cleanly by restarting warm engine (takes only ~45ms!)
+        let _r = ag_start_engine(st)
+    } else if ptr_r64(st, 8) >= 0 {
+        let rst = bytes("RESET\n")
+        let tmp = ptr_r64(st, 312)
+        let n = ag_copy_vec_to_ptr(tmp, &rst, 16)
+        ag_write_all(ptr_r64(st, 8), tmp, n)
+    }
+    ptr_w64(st, 256, 1)
+}
+
+// Send a raw TURN message to warm punkai2 (escaping \n -> 0x1F)
+fn ag_send_turn(st: i64, payload: &VecI64) -> void {
+    if ptr_r64(st, 0) <= 0 { let _r = ag_start_engine(st) }
+    let ifd = ptr_r64(st, 8)
+    if ifd < 0 { return }
+    let mut cmd = bytes("TURN 384 ")
+    let tp = ptr_r64(st, 48)
+    if tp >= 10 { vec_push(&mut cmd, 48 + tp / 10) }
+    vec_push(&mut cmd, 48 + (tp % 10))
+    vec_push(&mut cmd, 32)
+    let n = vec_len(payload)
+    for i in 0..n {
+        let c = vec_get(payload, i)
+        if c == 10 { vec_push(&mut cmd, 31) }
+        else if c != 13 && c != 0 { vec_push(&mut cmd, c) }
+    }
+    vec_push(&mut cmd, 10)
+
+    let buf = ml_alloc(vec_len(&cmd) + 32)
+    let bl = ag_copy_vec_to_ptr(buf, &cmd, vec_len(&cmd))
+    ag_write_all(ifd, buf, bl)
+
+    // Create empty streaming assistant message
+    let mut mn = vec_new()
+    ag_model_label(ptr_r64(st, 32), &mut mn)
+    let empty = vec_new()
+    let _mid = ag_add_msg(st, 1, &mn, &empty)
+
+    ptr_w64(st, 24, 2)  // generating!
+    ptr_w64(st, 144, 0) // expecting tokens before 0x1E
+    ptr_w64(st, 304, 0)
+    let stxt = bytes("Generando respuesta...")
+    ag_set_status(st, &stxt)
+}
+
+// Parse a completed control line from punkai2 (READY ... / STATS ... / OK_*)
+fn ag_handle_ctrl_line(st: i64, ptr: i64, len: i64) -> void {
+    if len < 4 { return }
+    // READY <load_ms> <layers> <dim> <hidden> <vocab> <threads> <ctx_len>
+    if ptr_r8(ptr, 0) == 82 && ptr_r8(ptr, 1) == 69 && ptr_r8(ptr, 2) == 65 && ptr_r8(ptr, 3) == 68 {
+        let mut p = 6
+        let mut f = 0
+        while p < len && f < 7 {
+            let s = p
+            while p < len && ptr_r8(ptr, p) != 32 { p += 1 }
+            let v = ag_parse_int_slice(ptr, s, p)
+            if f == 0 { ptr_w64(st, 112, v) }
+            else if f == 6 { ptr_w64(st, 104, v) }
+            p += 1
+            f += 1
+        }
+        if ptr_r64(st, 24) == 0 { ptr_w64(st, 24, 1) }
+        let mut msg = bytes("Listo · ")
+        let mut mn = vec_new()
+        ag_model_label(ptr_r64(st, 32), &mut mn)
+        append_vec(&mut msg, &mn)
+        ag_set_status(st, &msg)
+        return
+    }
+    // STATS <pf_toks> <pf_ms> <gen_toks> <gen_ms> <tps_x10> <ctx_pos>
+    if ptr_r8(ptr, 0) == 83 && ptr_r8(ptr, 1) == 84 && ptr_r8(ptr, 2) == 65 && ptr_r8(ptr, 3) == 84 {
+        let mut p = 6
+        let mut f = 0
+        while p < len && f < 6 {
+            let s = p
+            while p < len && ptr_r8(ptr, p) != 32 { p += 1 }
+            let v = ag_parse_int_slice(ptr, s, p)
+            if f == 4 { ptr_w64(st, 88, v) }
+            else if f == 5 { ptr_w64(st, 96, v) }
+            p += 1
+            f += 1
+        }
+        ptr_w64(st, 24, 1)  // back to ready!
+        ptr_w64(st, 144, 0)
+        let mut msg = bytes("Listo · ")
+        let mut mn = vec_new()
+        ag_model_label(ptr_r64(st, 32), &mut mn)
+        append_vec(&mut msg, &mn)
+        ag_set_status(st, &msg)
+    }
+}
+
+// Non-blocking drain of punkai2 stdout pipe (called whenever ml_poll2 signals fd2!)
+fn ag_poll_ai(st: i64) -> void {
+    let ofd = ptr_r64(st, 16)
+    if ofd < 0 { return }
+    let tmp = ptr_r64(st, 312)
+    let lbuf = ptr_r64(st, 296)
+    while true {
+        let n = ml_read_buf(ofd, tmp, 2048)
+        if n <= 0 { break }
+        let mut i = 0
+        while i < n {
+            let b = ptr_r8(tmp, i)
+            let state = ptr_r64(st, 24)
+            let got_s = ptr_r64(st, 144)
+            if state == 2 && got_s == 0 {
+                if b == 30 {
+                    // 0x1E record separator -> STATS line follows!
+                    ptr_w64(st, 144, 1)
+                    ptr_w64(st, 304, 0)
+                } else {
+                    // Stream raw UTF-8 token byte directly to live chat bubble!
+                    let one = tmp + i
+                    ag_append_to_last_msg(st, one, 1)
+                }
+            } else {
+                // Accumulate control line until '\n'
+                let mut ll = ptr_r64(st, 304)
+                if b == 10 {
+                    ag_handle_ctrl_line(st, lbuf, ll)
+                    ptr_w64(st, 304, 0)
+                } else if b != 13 && ll < 4000 {
+                    ptr_w8(lbuf, ll, b)
+                    ptr_w64(st, 304, ll + 1)
+                }
+            }
+            i += 1
+        }
+    }
+}
+
+// ============================================================================
+// REAL PROJECT WORKSPACE: File Explorer, Code Editor, & Project Terminal
+// ============================================================================
+fn ag_refresh_files(st: i64) -> void {
+    let cwd = ptr_r64(st, 352)
+    let dbuf = ptr_r64(st, 320)
+    let n = ml_readdir_flat(cwd, dbuf, 32000)
+    if n < 0 { ptr_w64(st, 344, 0)  return }
+    ptr_w64(st, 328, n)
+    let ents = ptr_r64(st, 336)
+    let mut cnt = 0
+    let mut pos = 0
+    while pos < n && cnt < 480 {
+        let typ = ptr_r8(dbuf, pos)
+        let s = pos + 1
+        let mut e = s
+        while e < n && ptr_r8(dbuf, e) != 10 { e += 1 }
+        let elen = e - s
+        // Hide noisy .git internals while keeping normal files & folders crisp
+        let is_git_dot = if elen >= 4 && ptr_r8(dbuf, s) == 46 && ptr_r8(dbuf, s + 1) == 103 && ptr_r8(dbuf, s + 2) == 105 && ptr_r8(dbuf, s + 3) == 116 { 1 } else { 0 }
+        if elen > 0 && is_git_dot == 0 {
+            let eo = cnt * 24
+            let isd = if typ == 68 { 1 } else { 0 }
+            ptr_w64(ents, eo, isd)
+            ptr_w64(ents, eo + 8, s)
+            ptr_w64(ents, eo + 16, elen)
+            cnt += 1
+        }
+        pos = e + 1
+    }
+    // Simple deterministic sort: directories first, then alphabetical!
+    let mut a = 0
+    while a < cnt {
+        let mut b = a + 1
+        while b < cnt {
+            let da = ptr_r64(ents, a * 24)
+            let db = ptr_r64(ents, b * 24)
+            let mut swap = 0
+            if da < db { swap = 1 }
+            else if da == db {
+                let oa = ptr_r64(ents, a * 24 + 8)
+                let la = ptr_r64(ents, a * 24 + 16)
+                let ob = ptr_r64(ents, b * 24 + 8)
+                let lb = ptr_r64(ents, b * 24 + 16)
+                let ml = if la < lb { la } else { lb }
+                let mut k = 0
+                let mut cmp = 0
+                while k < ml {
+                    let ca = web_lower(ptr_r8(dbuf, oa + k))
+                    let cb = web_lower(ptr_r8(dbuf, ob + k))
+                    if ca != cb { cmp = ca - cb  break }
+                    k += 1
+                }
+                if cmp == 0 { cmp = la - lb }
+                if cmp > 0 { swap = 1 }
+            }
+            if swap == 1 {
+                let t0 = ptr_r64(ents, a * 24)
+                let t1 = ptr_r64(ents, a * 24 + 8)
+                let t2 = ptr_r64(ents, a * 24 + 16)
+                ptr_w64(ents, a * 24, ptr_r64(ents, b * 24))
+                ptr_w64(ents, a * 24 + 8, ptr_r64(ents, b * 24 + 8))
+                ptr_w64(ents, a * 24 + 16, ptr_r64(ents, b * 24 + 16))
+                ptr_w64(ents, b * 24, t0)
+                ptr_w64(ents, b * 24 + 8, t1)
+                ptr_w64(ents, b * 24 + 16, t2)
+            }
+            b += 1
+        }
+        a += 1
+    }
+    ptr_w64(st, 344, cnt)
+    ptr_w64(st, 224, 0)
+    ptr_w64(st, 232, -1)
+    ptr_w64(st, 256, 1)
+}
+
+fn ag_cd_parent(st: i64) -> void {
+    let cb = ptr_r64(st, 352)
+    let mut cl = ptr_r64(st, 360)
+    if cl <= 1 { return }
+    cl -= 1
+    while cl > 1 && ptr_r8(cb, cl) != 47 { cl -= 1 }
+    if cl == 0 { cl = 1 }
+    ptr_w8(cb, cl, 0)
+    ptr_w64(st, 360, cl)
+    ag_refresh_files(st)
+}
+
+fn ag_open_entry(st: i64, idx: i64) -> void {
+    let cnt = ptr_r64(st, 344)
+    if idx < 0 || idx >= cnt { return }
+    let ents = ptr_r64(st, 336)
+    let dbuf = ptr_r64(st, 320)
+    let is_dir = ptr_r64(ents, idx * 24)
+    let off = ptr_r64(ents, idx * 24 + 8)
+    let elen = ptr_r64(ents, idx * 24 + 16)
+
+    // Build full path "<cwd>/<name>"
+    let mut full = vec_new()
+    let cb = ptr_r64(st, 352)
+    let cl = ptr_r64(st, 360)
+    ag_append_ptr_to_vec(cb, cl, &mut full)
+    if cl > 0 && ptr_r8(cb, cl - 1) != 47 { vec_push(&mut full, 47) }
+    ag_append_ptr_to_vec(dbuf + off, elen, &mut full)
+
+    if is_dir == 1 {
+        ptr_w64(st, 360, ag_copy_vec_to_ptr(cb, &full, 1000))
+        ag_refresh_files(st)
+        return
+    }
+
+    // Open file into Code Editor (cap at 240 KB for snappy UI)
+    let sz = ml_file_size(&full)
+    let eb = ptr_r64(st, 368)
+    let ep = ptr_r64(st, 384)
+    ptr_w64(st, 392, ag_copy_vec_to_ptr(ep, &full, 1000))
+    ptr_w64(st, 232, idx)
+    ptr_w64(st, 160, 1) // Switch right panel to Editor tab!
+    ptr_w64(st, 208, 0)
+    ptr_w64(st, 240, 0)
+    if sz <= 0 {
+        ptr_w64(st, 376, 0)
+    } else {
+        let mp = ml_mmap_file(&full)
+        if mp != 0 {
+            let mut copy_n = sz
+            if copy_n > 200000 { copy_n = 200000 }
+            // Check if binary (first 64 bytes contain 0)
+            let mut is_bin = 0
+            let chk = if copy_n < 64 { copy_n } else { 64 }
+            for k in 0..chk { if ptr_r8(mp, k) == 0 { is_bin = 1  break } }
+            if is_bin == 1 {
+                let bm = bytes("// Archivo binario — vista previa de texto omitida.\n")
+                ptr_w64(st, 376, ag_copy_vec_to_ptr(eb, &bm, 256))
+            } else {
+                for k in 0..copy_n { ptr_w8(eb, k, ptr_r8(mp, k)) }
+                ptr_w64(st, 376, copy_n)
+            }
+        }
+    }
+    ptr_w64(st, 256, 1)
+}
+
+fn ag_save_editor(st: i64) -> void {
+    let epl = ptr_r64(st, 392)
+    if epl <= 0 { return }
+    let mut pv = vec_new()
+    ag_copy_ptr_to_vec(ptr_r64(st, 384), epl, &mut pv)
+    let _w = ml_write_file(&pv, ptr_r64(st, 368), ptr_r64(st, 376))
+    ptr_w64(st, 240, 0)
+    let ok = bytes("Archivo guardado en disco")
+    ag_set_status(st, &ok)
+}
+
+fn ag_term_append(st: i64, ptr: i64, len: i64) -> void {
+    let tb = ptr_r64(st, 400)
+    let mut tl = ptr_r64(st, 408)
+    if tl + len >= 250000 {
+        // Keep last 64 KB
+        let keep = 65536
+        let start = tl - keep
+        for i in 0..keep { ptr_w8(tb, i, ptr_r8(tb, start + i)) }
+        tl = keep
+    }
+    for i in 0..len { ptr_w8(tb, tl + i, ptr_r8(ptr, i)) }
+    ptr_w64(st, 408, tl + len)
+    ptr_w64(st, 256, 1)
+}
+
+fn ag_run_terminal_cmd(st: i64, cmd: &VecI64) -> void {
+    if vec_len(cmd) == 0 { return }
+    // Kill previous terminal command if still running
+    let opid = ptr_r64(st, 120)
+    if opid > 0 {
+        let _k = ml_kill_pid(opid, 15)
+        if ptr_r64(st, 128) >= 0 { sys_close(ptr_r64(st, 128)) }
+        if ptr_r64(st, 136) >= 0 { sys_close(ptr_r64(st, 136)) }
+    }
+    // Echo "$ <cmd>\n" to terminal buffer
+    let mut hdr = bytes("$ ")
+    append_vec(&mut hdr, cmd)
+    vec_push(&mut hdr, 10)
+    let hbuf = ml_alloc(vec_len(&hdr) + 16)
+    let hn = ag_copy_vec_to_ptr(hbuf, &hdr, vec_len(&hdr))
+    ag_term_append(st, hbuf, hn)
+
+    let cbuf = ml_alloc(vec_len(cmd) + 16)
+    let _cn = ag_copy_vec_to_ptr(cbuf, cmd, vec_len(cmd))
+    let out3 = ml_alloc(32)
+    let pid = ml_spawn_pipes(cbuf, ptr_r64(st, 352), out3)
+    if pid > 0 {
+        ptr_w64(st, 120, ptr_r64(out3, 0))
+        ptr_w64(st, 128, ptr_r64(out3, 8))
+        ptr_w64(st, 136, ptr_r64(out3, 16))
+        ptr_w64(st, 160, 2) // Switch right panel to Terminal tab!
+        ptr_w64(st, 256, 1)
+    }
+}
+
+fn ag_poll_term(st: i64) -> void {
+    let tfd = ptr_r64(st, 136)
+    if tfd < 0 { return }
+    let tmp = ptr_r64(st, 312)
+    let mut got_eof = 0
+    while true {
+        let n = ml_read_buf(tfd, tmp, 2048)
+        if n > 0 {
+            ag_term_append(st, tmp, n)
+        } else if n == 0 {
+            got_eof = 1
+            break
+        } else {
+            break
+        }
+    }
+    let pid = ptr_r64(st, 120)
+    if got_eof == 1 || (pid > 0 && ml_kill_pid(pid, 0) > 0) {
+        if ptr_r64(st, 128) >= 0 { sys_close(ptr_r64(st, 128)) }
+        if ptr_r64(st, 136) >= 0 { sys_close(ptr_r64(st, 136)) }
+        ptr_w64(st, 120, -1)
+        ptr_w64(st, 128, -1)
+        ptr_w64(st, 136, -1)
+        ag_refresh_files(st)
+    }
+}
+
+// ============================================================================
+// SMART AGENTIC PROMPT ROUTER (Auto Web TLS 1.3 + /web + /run + /ls + /read)
+// ============================================================================
+fn ag_has_prefix(v: &VecI64, pfx: &VecI64) -> i64 {
+    let n = vec_len(v)
+    let m = vec_len(pfx)
+    if n < m { return 0 }
+    for i in 0..m { if vec_get(v, i) != vec_get(pfx, i) { return 0 } }
+    return 1
+}
+
+// Heuristic: does this prompt benefit from live native TLS 1.3 Wikipedia/Web lookup?
+fn ag_needs_web(prompt: &VecI64) -> i64 {
+    let p_https = bytes("https://")
+    let p_http  = bytes("http://")
+    if web_find_ci(prompt, &p_https, 0) >= 0 || web_find_ci(prompt, &p_http, 0) >= 0 { return 2 }
+    let k1 = bytes("busca")       if web_find_ci(prompt, &k1, 0) >= 0 { return 1 }
+    let k2 = bytes("internet")    if web_find_ci(prompt, &k2, 0) >= 0 { return 1 }
+    let k3 = bytes("wikipedia")   if web_find_ci(prompt, &k3, 0) >= 0 { return 1 }
+    let k4 = bytes("compuesta")   if web_find_ci(prompt, &k4, 0) >= 0 { return 1 }
+    let k5 = bytes("ingredientes")if web_find_ci(prompt, &k5, 0) >= 0 { return 1 }
+    let k6 = bytes("monster")     if web_find_ci(prompt, &k6, 0) >= 0 { return 1 }
+    let k7 = bytes("noticias")    if web_find_ci(prompt, &k7, 0) >= 0 { return 1 }
+    let k8 = bytes("precio")      if web_find_ci(prompt, &k8, 0) >= 0 { return 1 }
+    let k9 = bytes("capital")     if web_find_ci(prompt, &k9, 0) >= 0 { return 1 }
+    let k10 = bytes("quien es")   if web_find_ci(prompt, &k10, 0) >= 0 { return 1 }
+    let k11 = bytes("quien fue")  if web_find_ci(prompt, &k11, 0) >= 0 { return 1 }
+    let k12 = bytes("que es ")    if web_find_ci(prompt, &k12, 0) >= 0 { return 1 }
+    let k13 = bytes("actualidad") if web_find_ci(prompt, &k13, 0) >= 0 { return 1 }
+    return 0
+}
+
+fn ag_update_browser_from_vecs(st: i64, url_bar: &mut VecI64, p_title: &VecI64, p_url: &VecI64, p_body: &VecI64, p_links: &VecI64) -> void {
+    if vec_len(p_url) > 0 {
+        vec_clear(url_bar)
+        append_vec(url_bar, p_url)
+    }
+    ptr_w64(st, 456, ag_copy_vec_to_ptr(ptr_r64(st, 448), p_title, 500))
+    ptr_w64(st, 472, ag_copy_vec_to_ptr(ptr_r64(st, 464), p_body, 64000))
+    ptr_w64(st, 488, ag_copy_vec_to_ptr(ptr_r64(st, 480), p_links, 16000))
+    ptr_w64(st, 200, 0)
+    if ptr_r64(st, 64) == 1 { ptr_w64(st, 160, 0) } // Switch right panel to Browser!
+    ptr_w64(st, 256, 1)
+}
+
+// Submit user prompt: executes autonomous native tools (Web/Files/Terminal) + streams punkai2!
+fn ag_submit_prompt(st: i64, prompt: &VecI64, url_bar: &mut VecI64) -> void {
+    let n = vec_len(prompt)
+    if n == 0 { return }
+
+    // 1. Add user bubble
+    let utitle = bytes("Tú")
+    let _um = ag_add_msg(st, 0, &utitle, prompt)
+
+    // 2. Check explicit slash commands or smart auto-tools!
+    let p_reset = bytes("/reset")
+    if ag_has_prefix(prompt, &p_reset) == 1 { ag_reset_chat(st) return }
+
+    let p_run = bytes("/run ")
+    if ag_has_prefix(prompt, &p_run) == 1 && ptr_r64(st, 80) == 1 {
+        let mut cmd = vec_new()
+        let mut k = 5
+        while k < n { vec_push(&mut cmd, vec_get(prompt, k))  k += 1 }
+        ag_run_terminal_cmd(st, &cmd)
+        let tt = bytes("TERMINAL · Ejecutado en proyecto")
+        let _tm = ag_add_msg(st, 4, &tt, &cmd)
+        return
+    }
+
+    let p_ls = bytes("/ls")
+    if ag_has_prefix(prompt, &p_ls) == 1 && ptr_r64(st, 72) == 1 {
+        ag_refresh_files(st)
+        let mut flist = vec_new()
+        let cnt = ptr_r64(st, 344)
+        let ents = ptr_r64(st, 336)
+        let dbuf = ptr_r64(st, 320)
+        let mut lim = cnt
+        if lim > 25 { lim = 25 }
+        for k in 0..lim {
+            if k > 0 { vec_push(&mut flist, 44) vec_push(&mut flist, 32) }
+            if ptr_r64(ents, k * 24) == 1 { vec_push(&mut flist, 91) }
+            ag_append_ptr_to_vec(dbuf + ptr_r64(ents, k * 24 + 8), ptr_r64(ents, k * 24 + 16), &mut flist)
+            if ptr_r64(ents, k * 24) == 1 { vec_push(&mut flist, 93) }
+        }
+        let tt = bytes("ARCHIVOS · Explorador local")
+        let _tm = ag_add_msg(st, 3, &tt, &flist)
+        let mut full_p = bytes("[Archivos del proyecto: ")
+        append_vec(&mut full_p, &flist)
+        let sep = bytes("]\nResume brevemente qué contiene este proyecto.")
+        append_vec(&mut full_p, &sep)
+        ag_send_turn(st, &full_p)
+        return
+    }
+
+    // Check if user wants project analysis ("analizar este proyecto" / "archivos del proyecto")
+    let k_proj = bytes("este proyecto")
+    if ptr_r64(st, 72) == 1 && web_find_ci(prompt, &k_proj, 0) >= 0 {
+        ag_refresh_files(st)
+        let mut flist = vec_new()
+        let cnt = ptr_r64(st, 344)
+        let ents = ptr_r64(st, 336)
+        let dbuf = ptr_r64(st, 320)
+        let lim = if cnt > 20 { 20 } else { cnt }
+        for k in 0..lim {
+            if k > 0 { vec_push(&mut flist, 44) vec_push(&mut flist, 32) }
+            ag_append_ptr_to_vec(dbuf + ptr_r64(ents, k * 24 + 8), ptr_r64(ents, k * 24 + 16), &mut flist)
+        }
+        let tt = bytes("ARCHIVOS · Lectura del directorio activo")
+        let _tm = ag_add_msg(st, 3, &tt, &flist)
+        let mut full_p = bytes("[Archivos en el directorio actual: ")
+        append_vec(&mut full_p, &flist)
+        let sep = bytes("]\n")
+        append_vec(&mut full_p, &sep)
+        append_vec(&mut full_p, prompt)
+        ag_send_turn(st, &full_p)
+        return
+    }
+
+    // Check if user wants system diagnostic ("diagnóstico" / "diagnostico")
+    let k_diag = bytes("diagn")
+    if ptr_r64(st, 80) == 1 && web_find_ci(prompt, &k_diag, 0) >= 0 {
+        let cmd = bytes("uname -srm && nproc && free -h | head -n 2")
+        ag_run_terminal_cmd(st, &cmd)
+        let tt = bytes("TERMINAL · Diagnóstico del sistema")
+        let _tm = ag_add_msg(st, 4, &tt, &cmd)
+        let mut full_p = bytes("Acabo de lanzar un diagnóstico del sistema en la Terminal integrada (`uname -srm && nproc && free -h`). Explica brevemente qué muestra cada dato.")
+        ag_send_turn(st, &full_p)
+        return
+    }
+
+    // Native TLS 1.3 Web Search or Direct URL Browse!
+    let p_web = bytes("/web ")
+    let is_slash_web = ag_has_prefix(prompt, &p_web)
+    let web_kind = if is_slash_web == 1 { 1 } else if ptr_r64(st, 56) == 1 { ag_needs_web(prompt) } else { 0 }
+
+    if web_kind == 2 {
+        // Extract URL and browse natively via TLS 1.3!
+        let p_h = bytes("http")
+        let us = web_find_ci(prompt, &p_h, 0)
+        let mut u = vec_new()
+        let mut k = us
+        while k < n && vec_get(prompt, k) > 32 { vec_push(&mut u, vec_get(prompt, k))  k += 1 }
+        let stxt = bytes("Navegando TLS 1.3...")
+        ag_set_status(st, &stxt)
+        let mut pt = vec_new()  let mut pb = vec_new()  let mut pl = vec_new()
+        let br = web_browse_live(&u, &mut pt, &mut pb, &mut pl)
+        let br_ok = if br > 0 { br } else { 0 }
+        ptr_w64(st, 248, br_ok)
+        ag_update_browser_from_vecs(st, url_bar, &pt, &u, &pb, &pl)
+        let tt = bytes("NAVEGADOR TLS 1.3 · Página leída")
+        let _tm = ag_add_msg(st, 2, &tt, &pt)
+
+        let mut full_p = bytes("[Contenido web de ")
+        append_vec(&mut full_p, &pt)
+        let m2 = bytes("]: ")
+        append_vec(&mut full_p, &m2)
+        let mut cap = vec_len(&pb)
+        if cap > 480 { cap = 480 }
+        while cap > 0 && (vec_get(&pb, cap - 1) & 192) == 128 { cap -= 1 }
+        if cap > 0 && vec_get(&pb, cap - 1) >= 192 { cap -= 1 }
+        for j in 0..cap {
+            let ch = vec_get(&pb, j)
+            let och = if ch == 10 { 32 } else { ch }
+            vec_push(&mut full_p, och)
+        }
+        let m3 = bytes("\nPregunta del usuario: ")
+        append_vec(&mut full_p, &m3)
+        append_vec(&mut full_p, prompt)
+        ag_send_turn(st, &full_p)
+        return
+    }
+
+    if web_kind == 1 {
+        let mut q = vec_new()
+        let qs = if is_slash_web == 1 { 5 } else { 0 }
+        let mut k = qs
+        while k < n { vec_push(&mut q, vec_get(prompt, k))  k += 1 }
+        let stxt = bytes("Buscando en Internet (TLS 1.3)...")
+        ag_set_status(st, &stxt)
+        let mut rag = vec_new()
+        let mut pt = vec_new()  let mut pu = vec_new()  let mut pb = vec_new()  let mut pl = vec_new()
+        let hits = web_search_live(&q, &mut rag, &mut pt, &mut pu, &mut pb, &mut pl)
+        if hits > 0 {
+            ptr_w64(st, 248, vec_len(&pb))
+            ag_update_browser_from_vecs(st, url_bar, &pt, &pu, &pb, &pl)
+            let tt = bytes("INTERNET TLS 1.3 · Fuente verificada")
+            let _tm = ag_add_msg(st, 2, &tt, &rag)
+            let mut full_p = vec_new()
+            append_vec(&mut full_p, &rag)
+            let m3 = bytes("\nResponde de forma clara en español a: ")
+            append_vec(&mut full_p, &m3)
+            append_vec(&mut full_p, &q)
+            ag_send_turn(st, &full_p)
+            return
+        }
+    }
+
+    // Standard direct local LLM turn!
+    ag_send_turn(st, prompt)
+}
