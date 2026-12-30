@@ -1,0 +1,547 @@
+// ============================================================================
+// ai/punkai.pnk — punkAI: 100% Pure `punk` Transformer LLM Inference Engine!
+// ZERO C, ZERO libc, ZERO libm, ZERO Python, ZERO PyTorch, ZERO LLVM!
+// Supports BOTH:
+//   1. Standard Llama-2 f32 checkpoints (.bin: stories15M / 42M / 110M)
+//   2. 3.55x smaller Q8_0 quantized checkpoints (.pq8: PUNKQ8 format)
+// Hardware acceleration: native AVX2 + FMA 4-row matmul, Q8_0 AVX2 dot,
+// AVX2 RMSNorm/AXPY, x87 hardware exp/sin/cos/pow, zero-copy SYS_mmap!
+//
+// Usage:
+//   ./punkai <model.bin|model.pq8> <tokenizer.bin> [prompt] [steps] [temp_x100] [seed]
+//   ./punkai <model> <tokenizer> -i   (interactive streaming chat/completion!)
+// ============================================================================
+
+import "tokenizer.pnk"
+
+// Config + Weights + RunState packed in raw 8-byte aligned structs:
+// cfg (128 B):
+//   [0]=dim, [8]=hidden_dim, [16]=n_layers, [24]=n_heads, [32]=n_kv_heads,
+//   [40]=vocab_size, [48]=seq_len, [56]=shared_weights, [64]=is_q8,
+//   [72]=head_size, [80]=kv_dim, [88]=kv_mul
+// wts (128 B):
+//   [0]=token_emb, [8]=rms_att, [16]=wq, [24]=wk, [32]=wv, [40]=wo,
+//   [48]=rms_ffn, [56]=w1, [64]=w2, [72]=w3, [80]=rms_final, [88]=wcls
+// st (128 B):
+//   [0]=x, [8]=xb, [16]=xb2, [24]=hb, [32]=hb2, [40]=q,
+//   [48]=key_cache, [56]=value_cache, [64]=att, [72]=logits,
+//   [80]=xq8 (quantized activation buf for Q8_0 mode),
+//   [88]=rope_cos (precomputed cos/sin? computed on-the-fly with x87!),
+//   [96]=prob_idx (for top-p sorting)
+
+fn f64_ratio(num: i64, den: i64) -> i64 {
+    return f64_div(f64_from_i64(num), f64_from_i64(den))
+}
+
+fn q8_row_bytes(n: i64) -> i64 {
+    return (n / 32) * 36
+}
+
+// Dequantize one Q8_0 row (length n, mult of 32) into f32 dst[0..n]
+fn dequantize_row_q8(dst_f32: i64, src_q8: i64, n: i64) -> void {
+    let ng = n / 32
+    for g in 0..ng {
+        let bp = src_q8 + g * 36
+        let sc = ptr_rf32(bp, 0)
+        let base_i = g * 32
+        for k in 0..32 {
+            let qv = ptr_rs8(bp, 4 + k)
+            ptr_wf32(dst_f32, base_i + k, f64_mul(f64_from_i64(qv), sc))
+        }
+    }
+}
+
+fn load_model(path: &VecI64, cfg: i64, wts: i64) -> i64 {
+    let base = ml_mmap_file(path)
+    if base == 0 { return 0 }
+
+    let magic = ptr_r32(base, 0)
+    let mut is_q8 = 0
+    let mut hdr_off = 0
+    if magic == 944852560 { // "PNQ8" (0x38514E50)
+        is_q8 = 1
+        hdr_off = 8
+    }
+
+    let dim        = ptr_r32(base, hdr_off + 0)
+    let hidden_dim = ptr_r32(base, hdr_off + 4)
+    let n_layers   = ptr_r32(base, hdr_off + 8)
+    let n_heads    = ptr_r32(base, hdr_off + 12)
+    let n_kv_heads = ptr_r32(base, hdr_off + 16)
+    let raw_vocab  = ptr_r32(base, hdr_off + 20)
+    let seq_len    = ptr_r32(base, hdr_off + 24)
+    let shared_w   = if is_q8 == 1 { ptr_r32(base, 36) } else if raw_vocab > 0 { 1 } else { 0 }
+    let vocab_size = if raw_vocab < 0 { 0 - raw_vocab } else { raw_vocab }
+    let head_size  = dim / n_heads
+    let kv_dim     = (dim * n_kv_heads) / n_heads
+    let kv_mul     = n_heads / n_kv_heads
+
+    ptr_w64(cfg, 0,  dim)
+    ptr_w64(cfg, 8,  hidden_dim)
+    ptr_w64(cfg, 16, n_layers)
+    ptr_w64(cfg, 24, n_heads)
+    ptr_w64(cfg, 32, n_kv_heads)
+    ptr_w64(cfg, 40, vocab_size)
+    ptr_w64(cfg, 48, seq_len)
+    ptr_w64(cfg, 56, shared_w)
+    ptr_w64(cfg, 64, is_q8)
+    ptr_w64(cfg, 72, head_size)
+    ptr_w64(cfg, 80, kv_dim)
+    ptr_w64(cfg, 88, kv_mul)
+
+    if is_q8 == 0 {
+        let mut p = base + 28
+        let f4 = 4
+        ptr_w64(wts, 0, p)   p += vocab_size * dim * f4               // token_emb
+        ptr_w64(wts, 8, p)   p += n_layers * dim * f4                 // rms_att
+        ptr_w64(wts, 16, p)  p += n_layers * dim * dim * f4           // wq
+        ptr_w64(wts, 24, p)  p += n_layers * dim * kv_dim * f4        // wk
+        ptr_w64(wts, 32, p)  p += n_layers * dim * kv_dim * f4        // wv
+        ptr_w64(wts, 40, p)  p += n_layers * dim * dim * f4           // wo
+        ptr_w64(wts, 48, p)  p += n_layers * dim * f4                 // rms_ffn
+        ptr_w64(wts, 56, p)  p += n_layers * dim * hidden_dim * f4    // w1
+        ptr_w64(wts, 64, p)  p += n_layers * hidden_dim * dim * f4    // w2
+        ptr_w64(wts, 72, p)  p += n_layers * dim * hidden_dim * f4    // w3
+        ptr_w64(wts, 80, p)  p += dim * f4                            // rms_final
+        p += seq_len * head_size * f4                                 // skip legacy freq_cis_real + imag
+        if shared_w == 1 { ptr_w64(wts, 88, ptr_r64(wts, 0)) }
+        else { ptr_w64(wts, 88, p) }
+    } else {
+        // PUNKQ8 layout (64-byte header):
+        // f32 norms first, then Q8_0 quantized matrices (36 bytes per 32 weights)
+        let mut p = base + 64
+        let f4 = 4
+        ptr_w64(wts, 8, p)   p += n_layers * dim * f4                 // rms_att (f32)
+        ptr_w64(wts, 48, p)  p += n_layers * dim * f4                 // rms_ffn (f32)
+        ptr_w64(wts, 80, p)  p += dim * f4                            // rms_final (f32)
+        ptr_w64(wts, 0, p)   p += vocab_size * q8_row_bytes(dim)      // token_emb (Q8_0)
+        ptr_w64(wts, 16, p)  p += n_layers * dim * q8_row_bytes(dim)         // wq
+        ptr_w64(wts, 24, p)  p += n_layers * kv_dim * q8_row_bytes(dim)      // wk
+        ptr_w64(wts, 32, p)  p += n_layers * kv_dim * q8_row_bytes(dim)      // wv
+        ptr_w64(wts, 40, p)  p += n_layers * dim * q8_row_bytes(dim)         // wo
+        ptr_w64(wts, 56, p)  p += n_layers * hidden_dim * q8_row_bytes(dim)  // w1
+        ptr_w64(wts, 64, p)  p += n_layers * dim * q8_row_bytes(hidden_dim)  // w2
+        ptr_w64(wts, 72, p)  p += n_layers * hidden_dim * q8_row_bytes(dim)  // w3
+        if shared_w == 1 { ptr_w64(wts, 88, ptr_r64(wts, 0)) }
+        else { ptr_w64(wts, 88, p) }
+    }
+    return base
+}
+
+fn alloc_run_state(cfg: i64) -> i64 {
+    let dim        = ptr_r64(cfg, 0)
+    let hidden_dim = ptr_r64(cfg, 8)
+    let n_layers   = ptr_r64(cfg, 16)
+    let n_heads    = ptr_r64(cfg, 24)
+    let vocab_size = ptr_r64(cfg, 40)
+    let seq_len    = ptr_r64(cfg, 48)
+    let kv_dim     = ptr_r64(cfg, 80)
+
+    let st = ml_alloc(128)
+    ptr_w64(st, 0,  ml_alloc(dim * 4 + 64))
+    ptr_w64(st, 8,  ml_alloc(dim * 4 + 64))
+    ptr_w64(st, 16, ml_alloc(dim * 4 + 64))
+    ptr_w64(st, 24, ml_alloc(hidden_dim * 4 + 64))
+    ptr_w64(st, 32, ml_alloc(hidden_dim * 4 + 64))
+    ptr_w64(st, 40, ml_alloc(dim * 4 + 64))
+    ptr_w64(st, 48, ml_alloc(n_layers * seq_len * kv_dim * 4 + 64))
+    ptr_w64(st, 56, ml_alloc(n_layers * seq_len * kv_dim * 4 + 64))
+    ptr_w64(st, 64, ml_alloc(n_heads * seq_len * 4 + 64))
+    ptr_w64(st, 72, ml_alloc(vocab_size * 4 + 64))
+    let max_n = if hidden_dim > dim { hidden_dim } else { dim }
+    ptr_w64(st, 80, ml_alloc(q8_row_bytes(max_n) + 64))
+    ptr_w64(st, 96, ml_alloc(vocab_size * 8 + 64))
+
+    // Precompute RoPE inverse frequencies (head_size/2 f32s) + per-step cos/sin cache!
+    let head_size = ptr_r64(cfg, 72)
+    let half_hs = head_size / 2
+    let inv_freq = ml_alloc(half_hs * 4 + 64)
+    let one_f = f64_from_i64(1)
+    let ten_k = f64_from_i64(10000)
+    let hs_f  = f64_from_i64(head_size)
+    for k in 0..half_hs {
+        let exp_v = f64_div(f64_from_i64(k * 2), hs_f)
+        ptr_wf32(inv_freq, k, f64_div(one_f, f64_pow(ten_k, exp_v)))
+    }
+    ptr_w64(st, 88, inv_freq)
+    ptr_w64(st, 104, ml_alloc(head_size * 4 + 64)) // [0..half_hs)=cos, [half_hs..head_size)=sin
+    return st
+}
+
+// Numerically stable in-place Softmax over f32 x[0..size] using hardware x87 f64_exp!
+fn softmax_f32(x: i64, size: i64) -> void {
+    let mut max_v = ptr_rf32(x, 0)
+    for i in 1..size {
+        let v = ptr_rf32(x, i)
+        if f64_gt(v, max_v) == 1 { max_v = v }
+    }
+    let mut sum = f64_from_i64(0)
+    for i in 0..size {
+        let ev = f64_exp(f64_sub(ptr_rf32(x, i), max_v))
+        ptr_wf32(x, i, ev)
+        sum = f64_add(sum, ev)
+    }
+    for i in 0..size {
+        ptr_wf32(x, i, f64_div(ptr_rf32(x, i), sum))
+    }
+}
+
+// Full Llama-2 Transformer Forward Pass for one token at `pos`!
+// Returns pointer to `logits` f32[vocab_size].
+fn forward(cfg: i64, wts: i64, st: i64, token: i64, pos: i64) -> i64 {
+    let dim        = ptr_r64(cfg, 0)
+    let hidden_dim = ptr_r64(cfg, 8)
+    let n_layers   = ptr_r64(cfg, 16)
+    let n_heads    = ptr_r64(cfg, 24)
+    let vocab_size = ptr_r64(cfg, 40)
+    let seq_len    = ptr_r64(cfg, 48)
+    let is_q8      = ptr_r64(cfg, 64)
+    let head_size  = ptr_r64(cfg, 72)
+    let kv_dim     = ptr_r64(cfg, 80)
+    let kv_mul     = ptr_r64(cfg, 88)
+
+    let x   = ptr_r64(st, 0)
+    let xb  = ptr_r64(st, 8)
+    let xb2 = ptr_r64(st, 16)
+    let hb  = ptr_r64(st, 24)
+    let hb2 = ptr_r64(st, 32)
+    let q   = ptr_r64(st, 40)
+    let k_cache = ptr_r64(st, 48)
+    let v_cache = ptr_r64(st, 56)
+    let att     = ptr_r64(st, 64)
+    let logits  = ptr_r64(st, 72)
+    let xq8     = ptr_r64(st, 80)
+
+    // 1. Copy/dequantize token embedding into x[0..dim]
+    let emb_base = ptr_r64(wts, 0)
+    if is_q8 == 0 {
+        let src = emb_base + token * dim * 4
+        for i in 0..dim { ptr_w32(x, i * 4, ptr_ru32(src, i * 4)) }
+    } else {
+        dequantize_row_q8(x, emb_base + token * q8_row_bytes(dim), dim)
+    }
+
+    let one_f   = f64_from_i64(1)
+    let zero_f  = f64_from_i64(0)
+    let hs_f    = f64_from_i64(head_size)
+    let pos_f   = f64_from_i64(pos)
+    let inv_shs = f64_div(one_f, f64_sqrt(hs_f))
+
+    // Compute RoPE cos/sin ONCE per token (shared across all layers & heads!)
+    let half_hs  = head_size / 2
+    let inv_freq = ptr_r64(st, 88)
+    let rope_cs  = ptr_r64(st, 104)
+    for k in 0..half_hs {
+        let ang = f64_mul(pos_f, ptr_rf32(inv_freq, k))
+        ptr_wf32(rope_cs, k, f64_cos(ang))
+        ptr_wf32(rope_cs, half_hs + k, f64_sin(ang))
+    }
+
+    // 2. Forward through all Transformer layers
+    for l in 0..n_layers {
+        // 2a. Attention RMSNorm (hardware AVX2)
+        ml_rmsnorm_f32(xb, x, ptr_r64(wts, 8) + l * dim * 4, dim)
+
+        let loff = l * seq_len * kv_dim
+        let k_cur = k_cache + (loff + pos * kv_dim) * 4
+        let v_cur = v_cache + (loff + pos * kv_dim) * 4
+
+        // 2b. QKV matmuls (hardware 4-row AVX2 FMA or Q8_0 AVX2)
+        if is_q8 == 0 {
+            ml_matmul_f32(q,     xb, ptr_r64(wts, 16) + l * dim * dim * 4,    dim, dim)
+            ml_matmul_f32(k_cur, xb, ptr_r64(wts, 24) + l * dim * kv_dim * 4, dim, kv_dim)
+            ml_matmul_f32(v_cur, xb, ptr_r64(wts, 32) + l * dim * kv_dim * 4, dim, kv_dim)
+        } else {
+            ml_quantize_q8(xq8, xb, dim)
+            ml_matmul_q8(q,     xq8, ptr_r64(wts, 16) + l * dim * q8_row_bytes(dim),    dim, dim)
+            ml_matmul_q8(k_cur, xq8, ptr_r64(wts, 24) + l * kv_dim * q8_row_bytes(dim), dim, kv_dim)
+            ml_matmul_q8(v_cur, xq8, ptr_r64(wts, 32) + l * kv_dim * q8_row_bytes(dim), dim, kv_dim)
+        }
+
+        // 2c. RoPE Rotary Positional Embeddings (using cached cos/sin!)
+        let mut i = 0
+        while i < dim {
+            let pair = (i % head_size) / 2
+            let fcr = ptr_rf32(rope_cs, pair)
+            let fci = ptr_rf32(rope_cs, half_hs + pair)
+            let q0 = ptr_rf32(q, i)
+            let q1 = ptr_rf32(q, i + 1)
+            ptr_wf32(q, i,     f64_sub(f64_mul(q0, fcr), f64_mul(q1, fci)))
+            ptr_wf32(q, i + 1, f64_add(f64_mul(q0, fci), f64_mul(q1, fcr)))
+            if i < kv_dim {
+                let k0 = ptr_rf32(k_cur, i)
+                let k1 = ptr_rf32(k_cur, i + 1)
+                ptr_wf32(k_cur, i,     f64_sub(f64_mul(k0, fcr), f64_mul(k1, fci)))
+                ptr_wf32(k_cur, i + 1, f64_add(f64_mul(k0, fci), f64_mul(k1, fcr)))
+            }
+            i += 2
+        }
+
+        // 2d. Multi-Head Attention (with GQA support + AVX2 dot & axpy)
+        for h in 0..n_heads {
+            let q_h = q + h * head_size * 4
+            let att_h = att + h * seq_len * 4
+            let k_head_off = (h / kv_mul) * head_size
+            for t in 0..=pos {
+                let k_t = k_cache + (loff + t * kv_dim + k_head_off) * 4
+                let sc = f64_mul(ml_dot_f32(q_h, k_t, head_size), inv_shs)
+                ptr_wf32(att_h, t, sc)
+            }
+            softmax_f32(att_h, pos + 1)
+
+            let xb_h = xb + h * head_size * 4
+            for zi in 0..head_size { ptr_w32(xb_h, zi * 4, 0) }
+            for t in 0..=pos {
+                let v_t = v_cache + (loff + t * kv_dim + k_head_off) * 4
+                let a_w = ptr_rf32(att_h, t)
+                ml_axpy_f32(xb_h, v_t, a_w, head_size)
+            }
+        }
+
+        // 2e. Output projection + residual connection
+        if is_q8 == 0 {
+            ml_matmul_f32(xb2, xb, ptr_r64(wts, 40) + l * dim * dim * 4, dim, dim)
+        } else {
+            ml_quantize_q8(xq8, xb, dim)
+            ml_matmul_q8(xb2, xq8, ptr_r64(wts, 40) + l * dim * q8_row_bytes(dim), dim, dim)
+        }
+        ml_axpy_f32(x, xb2, one_f, dim)
+
+        // 2f. FFN RMSNorm + SwiGLU FFN: w2(silu(w1(xb)) * w3(xb))
+        ml_rmsnorm_f32(xb, x, ptr_r64(wts, 48) + l * dim * 4, dim)
+        if is_q8 == 0 {
+            ml_matmul_f32(hb,  xb, ptr_r64(wts, 56) + l * dim * hidden_dim * 4, dim, hidden_dim)
+            ml_matmul_f32(hb2, xb, ptr_r64(wts, 72) + l * dim * hidden_dim * 4, dim, hidden_dim)
+        } else {
+            ml_quantize_q8(xq8, xb, dim)
+            ml_matmul_q8(hb,  xq8, ptr_r64(wts, 56) + l * hidden_dim * q8_row_bytes(dim), dim, hidden_dim)
+            ml_matmul_q8(hb2, xq8, ptr_r64(wts, 72) + l * hidden_dim * q8_row_bytes(dim), dim, hidden_dim)
+        }
+
+        // SwiGLU non-linearity: hb[i] = (hb[i] / (1 + exp(-hb[i]))) * hb2[i]
+        for hi in 0..hidden_dim {
+            let v1 = ptr_rf32(hb, hi)
+            let silu = f64_div(v1, f64_add(one_f, f64_exp(f64_sub(zero_f, v1))))
+            ptr_wf32(hb, hi, f64_mul(silu, ptr_rf32(hb2, hi)))
+        }
+
+        if is_q8 == 0 {
+            ml_matmul_f32(xb, hb, ptr_r64(wts, 64) + l * hidden_dim * dim * 4, hidden_dim, dim)
+        } else {
+            ml_quantize_q8(xq8, hb, hidden_dim)
+            ml_matmul_q8(xb, xq8, ptr_r64(wts, 64) + l * dim * q8_row_bytes(hidden_dim), hidden_dim, dim)
+        }
+        ml_axpy_f32(x, xb, one_f, dim)
+    }
+
+    // 3. Final RMSNorm + Classifier logits
+    ml_rmsnorm_f32(x, x, ptr_r64(wts, 80), dim)
+    if is_q8 == 0 {
+        ml_matmul_f32(logits, x, ptr_r64(wts, 88), dim, vocab_size)
+    } else {
+        ml_quantize_q8(xq8, x, dim)
+        ml_matmul_q8(logits, xq8, ptr_r64(wts, 88), dim, vocab_size)
+    }
+    return logits
+}
+
+// --- SAMPLING: Greedy Argmax + Temperature/Multinomial (xorshift64*) --------
+
+fn rng_next(rng_ptr: i64) -> i64 {
+    let mut s = ptr_r64(rng_ptr, 0)
+    s = s ^ ((s >> 12) & 4503599627370495)
+    s = s ^ (s << 25)
+    s = s ^ ((s >> 27) & 137438953471)
+    ptr_w64(rng_ptr, 0, s)
+    let r = (s * 2685821657736338717) & 2147483647
+    return f64_div(f64_from_i64(r), f64_from_i64(2147483648))
+}
+
+fn sample_argmax(logits: i64, n: i64) -> i64 {
+    let mut best_i = 0
+    let mut best_v = ptr_rf32(logits, 0)
+    for i in 1..n {
+        let v = ptr_rf32(logits, i)
+        if f64_gt(v, best_v) == 1 {
+            best_v = v
+            best_i = i
+        }
+    }
+    return best_i
+}
+
+fn sample_token(logits: i64, n: i64, temp_x100: i64, rng_ptr: i64) -> i64 {
+    if temp_x100 <= 0 { return sample_argmax(logits, n) }
+    let inv_t = f64_ratio(100, temp_x100)
+    for i in 0..n {
+        ptr_wf32(logits, i, f64_mul(ptr_rf32(logits, i), inv_t))
+    }
+    softmax_f32(logits, n)
+    let coin = rng_next(rng_ptr)
+    let mut cdf = f64_from_i64(0)
+    for i in 0..n {
+        cdf = f64_add(cdf, ptr_rf32(logits, i))
+        if f64_gt(cdf, coin) == 1 { return i }
+    }
+    return n - 1
+}
+
+fn parse_int_vec(v: &VecI64) -> i64 {
+    let n = vec_len(v)
+    let mut res = 0
+    for i in 0..n {
+        let c = vec_get(v, i)
+        if c >= 48 && c <= 57 { res = res * 10 + (c - 48) }
+    }
+    return res
+}
+
+fn generate(ctx: i64, prompt_ptr: i64, prompt_len: i64, steps_in: i64, temp_x100: i64) -> void {
+    let cfg     = ptr_r64(ctx, 0)
+    let wts     = ptr_r64(ctx, 8)
+    let st      = ptr_r64(ctx, 16)
+    let tok     = ptr_r64(ctx, 24)
+    let rng_ptr = ptr_r64(ctx, 32)
+    let seq_len = ptr_r64(cfg, 48)
+    let vocab_size = ptr_r64(cfg, 40)
+    let mut steps = steps_in
+    if steps <= 0 || steps > seq_len { steps = seq_len }
+
+    let prompt_toks = ml_alloc(seq_len * 8 + 64)
+    let num_prompt = tok_encode(tok, prompt_ptr, prompt_len, 1, prompt_toks)
+    if num_prompt < 1 { return }
+
+    let mut token = ptr_r64(prompt_toks, 0)
+    let mut pos = 0
+    let mut t_start = 0
+
+    while pos < steps {
+        let logits = forward(cfg, wts, st, token, pos)
+        let mut next = 0
+        if pos < num_prompt - 1 {
+            next = ptr_r64(prompt_toks, (pos + 1) * 8)
+        } else {
+            next = sample_token(logits, vocab_size, temp_x100, rng_ptr)
+        }
+        pos += 1
+        if next == 1 { break } // EOS/BOS stops generation cleanly
+        tok_emit(tok, token, next)
+        token = next
+        if t_start == 0 { t_start = ml_time_us() }
+    }
+
+    let nl = ml_alloc(8)
+    ptr_w8(nl, 0, 10)
+    ml_write_buf(1, nl, 1)
+
+    if pos > 1 && t_start > 0 {
+        let dt_us = ml_time_us() - t_start
+        if dt_us > 0 {
+            let tps_x10 = ((pos - 1) * 10000000) / dt_us
+            println("[punkAI] {} tokens in {} ms ({}.{} tok/s)",
+                pos - 1, dt_us / 1000, tps_x10 / 10, tps_x10 % 10)
+        }
+    }
+}
+
+fn main() -> i64 {
+    let ac = argc()
+    if ac < 3 {
+        println("punkAI 1.0 — 100% Pure punk Transformer LLM Engine (0 C, 0 libc, AVX2+FMA)")
+        println("Usage: punkai <model.bin|model.pq8> <tokenizer.bin> [prompt|-i] [steps] [temp_x100] [seed]")
+        return 1
+    }
+
+    let mut mpath = vec_new()
+    let mut tpath = vec_new()
+    argv_read(1, &mut mpath)
+    argv_read(2, &mut tpath)
+
+    let t_load0 = ml_time_us()
+    let cfg = ml_alloc(128)
+    let wts = ml_alloc(128)
+    let mptr = load_model(&mpath, cfg, wts)
+    if mptr == 0 {
+        println("error: could not mmap model file")
+        return 2
+    }
+    let tok = tok_load(&tpath, ptr_r64(cfg, 40))
+    if tok == 0 {
+        println("error: could not mmap tokenizer file")
+        return 2
+    }
+    let st = alloc_run_state(cfg)
+    let load_us = ml_time_us() - t_load0
+
+    let is_q8 = ptr_r64(cfg, 64)
+    if is_q8 == 1 {
+        println("[punkAI] Q8_0 model ready in {} us | dim={} layers={} heads={} vocab={} seq={}",
+            load_us, ptr_r64(cfg, 0), ptr_r64(cfg, 16), ptr_r64(cfg, 24), ptr_r64(cfg, 40), ptr_r64(cfg, 48))
+    } else {
+        println("[punkAI] f32 model ready in {} us | dim={} layers={} heads={} vocab={} seq={}",
+            load_us, ptr_r64(cfg, 0), ptr_r64(cfg, 16), ptr_r64(cfg, 24), ptr_r64(cfg, 40), ptr_r64(cfg, 48))
+    }
+
+    let rng_ptr = ml_alloc(16)
+    let mut seed = ml_time_us()
+    let mut steps = 200
+    let mut temp_x100 = 80
+    let mut interactive = 0
+
+    let pbuf = ml_alloc(4096)
+    let mut plen = 0
+
+    if ac >= 4 {
+        let mut arg3 = vec_new()
+        argv_read(3, &mut arg3)
+        if vec_len(&arg3) == 2 && vec_get(&arg3, 0) == 45 && vec_get(&arg3, 1) == 105 {
+            interactive = 1
+        } else {
+            plen = vec_len(&arg3)
+            if plen > 4000 { plen = 4000 }
+            for i in 0..plen { ptr_w8(pbuf, i, vec_get(&arg3, i)) }
+        }
+    }
+    if ac >= 5 {
+        let mut a4 = vec_new()
+        argv_read(4, &mut a4)
+        steps = parse_int_vec(&a4)
+    }
+    if ac >= 6 {
+        let mut a5 = vec_new()
+        argv_read(5, &mut a5)
+        temp_x100 = parse_int_vec(&a5)
+    }
+    if ac >= 7 {
+        let mut a6 = vec_new()
+        argv_read(6, &mut a6)
+        seed = parse_int_vec(&a6)
+    }
+    if seed == 0 { seed = 1337 }
+    ptr_w64(rng_ptr, 0, seed)
+
+    let ctx = ml_alloc(64)
+    ptr_w64(ctx, 0, cfg)
+    ptr_w64(ctx, 8, wts)
+    ptr_w64(ctx, 16, st)
+    ptr_w64(ctx, 24, tok)
+    ptr_w64(ctx, 32, rng_ptr)
+
+    if interactive == 1 {
+        println("[punkAI] Interactive mode — type a prompt and press Enter (empty line to exit):")
+        let pfx = ml_alloc(16)
+        ptr_w8(pfx, 0, 10) ptr_w8(pfx, 1, 62) ptr_w8(pfx, 2, 32) // "\n> "
+        while true {
+            ml_write_buf(1, pfx, 3)
+            let rn = ml_read_buf(0, pbuf, 1024)
+            if rn <= 1 { break }
+            let mut n = rn
+            while n > 0 && (ptr_r8(pbuf, n - 1) == 10 || ptr_r8(pbuf, n - 1) == 13) { n -= 1 }
+            if n == 0 { break }
+            generate(ctx, pbuf, n, steps, temp_x100)
+        }
+    } else {
+        generate(ctx, pbuf, plen, steps, temp_x100)
+    }
+    return 0
+}

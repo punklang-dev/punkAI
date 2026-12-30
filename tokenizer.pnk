@@ -1,0 +1,218 @@
+// ============================================================================
+// ai/tokenizer.pnk — 100% Pure `punk` SentencePiece BPE Tokenizer (0 libc!)
+// Reads standard llama2.c `tokenizer.bin` via zero-copy mmap, builds an O(1)
+// open-addressed hash table over all 32,000 tokens, and implements full
+// greedy highest-score BPE encoding + streaming UTF-8 / <0xHH> decoding!
+//
+// Tokenizer state struct (allocated in raw memory, 64 bytes):
+//   [0]  = vocab_size
+//   [8]  = max_token_len
+//   [16] = tok_ptrs  (i64[vocab_size]: direct mmap byte ptr to each piece)
+//   [24] = tok_lens  (i64[vocab_size]: byte len of each piece)
+//   [32] = tok_scrs  (f32[vocab_size]: raw f32 score bits -> ptr_rf32!)
+//   [40] = ht_keys   (i64[65536]: token id + 1, 0 = empty)
+//   [48] = scratch   (4096 B merge buffer)
+// ============================================================================
+
+fn tok_hash_mem(ptr: i64, len: i64) -> i64 {
+    let mut h = 2166136261
+    for i in 0..len {
+        h = (h ^ ptr_r8(ptr, i)) * 16777619
+        h = h & 4294967295
+    }
+    return h
+}
+
+fn tok_eq_mem(p1: i64, l1: i64, p2: i64, l2: i64) -> i64 {
+    if l1 != l2 { return 0 }
+    for i in 0..l1 {
+        if ptr_r8(p1, i) != ptr_r8(p2, i) { return 0 }
+    }
+    return 1
+}
+
+fn tok_ht_insert(tok: i64, id: i64, ptr: i64, len: i64) -> void {
+    let ht = ptr_r64(tok, 40)
+    let mut slot = tok_hash_mem(ptr, len) & 65535
+    while true {
+        if ptr_r64(ht, slot * 8) == 0 {
+            ptr_w64(ht, slot * 8, id + 1)
+            return
+        }
+        slot = (slot + 1) & 65535
+    }
+}
+
+fn tok_lookup(tok: i64, ptr: i64, len: i64) -> i64 {
+    let ht = ptr_r64(tok, 40)
+    let ptrs = ptr_r64(tok, 16)
+    let lens = ptr_r64(tok, 24)
+    let mut slot = tok_hash_mem(ptr, len) & 65535
+    while true {
+        let ent = ptr_r64(ht, slot * 8)
+        if ent == 0 { return -1 }
+        let id = ent - 1
+        if tok_eq_mem(ptr_r64(ptrs, id * 8), ptr_r64(lens, id * 8), ptr, len) == 1 {
+            return id
+        }
+        slot = (slot + 1) & 65535
+    }
+    return -1
+}
+
+fn tok_load(path: &VecI64, vocab_size: i64) -> i64 {
+    let base = ml_mmap_file(path)
+    if base == 0 { return 0 }
+    let tok = ml_alloc(64)
+    let ptrs = ml_alloc(vocab_size * 8)
+    let lens = ml_alloc(vocab_size * 8)
+    let scrs = ml_alloc(vocab_size * 4)
+    let ht   = ml_alloc(65536 * 8)
+    let scr  = ml_alloc(4096)
+
+    let max_len = ptr_r32(base, 0)
+    ptr_w64(tok, 0, vocab_size)
+    ptr_w64(tok, 8, max_len)
+    ptr_w64(tok, 16, ptrs)
+    ptr_w64(tok, 24, lens)
+    ptr_w64(tok, 32, scrs)
+    ptr_w64(tok, 40, ht)
+    ptr_w64(tok, 48, scr)
+
+    let mut off = 4
+    for i in 0..vocab_size {
+        let score_bits = ptr_ru32(base, off)
+        let tlen = ptr_r32(base, off + 4)
+        off += 8
+        ptr_w32(scrs, i * 4, score_bits)
+        ptr_w64(ptrs, i * 8, base + off)
+        ptr_w64(lens, i * 8, tlen)
+        tok_ht_insert(tok, i, base + off, tlen)
+        off += tlen
+    }
+    return tok
+}
+
+fn hex_nibble(c: i64) -> i64 {
+    if c >= 48 && c <= 57 { return c - 48 }
+    if c >= 65 && c <= 70 { return c - 55 }
+    if c >= 97 && c <= 102 { return c - 87 }
+    return -1
+}
+
+// Stream decoded token piece straight to stdout (fd=1) with zero allocations!
+fn tok_emit(tok: i64, prev_token: i64, token: i64) -> void {
+    let vs = ptr_r64(tok, 0)
+    if token < 0 || token >= vs { return }
+    let ptrs = ptr_r64(tok, 16)
+    let lens = ptr_r64(tok, 24)
+    let mut p = ptr_r64(ptrs, token * 8)
+    let mut n = ptr_r64(lens, token * 8)
+    if n <= 0 { return }
+
+    // Strip SentencePiece leading space right after BOS (token 1)
+    if prev_token == 1 && ptr_r8(p, 0) == 32 {
+        p += 1
+        n -= 1
+    }
+    if n <= 0 { return }
+
+    // Decode raw byte fallback tokens like `<0x0A>` -> '\n'
+    if n == 6 && ptr_r8(p, 0) == 60 && ptr_r8(p, 1) == 48 && ptr_r8(p, 2) == 120 && ptr_r8(p, 5) == 62 {
+        let hi = hex_nibble(ptr_r8(p, 3))
+        let lo = hex_nibble(ptr_r8(p, 4))
+        if hi >= 0 && lo >= 0 {
+            let b = (hi << 4) | lo
+            let scr = ptr_r64(tok, 48)
+            ptr_w8(scr, 0, b)
+            ml_write_buf(1, scr, 1)
+            return
+        }
+    }
+    ml_write_buf(1, p, n)
+}
+
+// Encode ASCII/UTF-8 prompt at text_ptr[0..text_len] into out_tokens (i64 array).
+// Returns number of encoded tokens (including BOS=1 if add_bos == 1).
+fn tok_encode(tok: i64, text_ptr: i64, text_len: i64, add_bos: i64, out_tokens: i64) -> i64 {
+    let ptrs = ptr_r64(tok, 16)
+    let lens = ptr_r64(tok, 24)
+    let scrs = ptr_r64(tok, 32)
+    let scr  = ptr_r64(tok, 48)
+
+    let mut nt = 0
+    if add_bos == 1 {
+        ptr_w64(out_tokens, nt * 8, 1) // BOS
+        nt += 1
+    }
+
+    // SentencePiece dummy prefix space before non-empty text
+    if text_len > 0 {
+        ptr_w8(scr, 0, 32)
+        let sp_id = tok_lookup(tok, scr, 1)
+        if sp_id >= 0 {
+            ptr_w64(out_tokens, nt * 8, sp_id)
+            nt += 1
+        }
+    }
+
+    // Initial UTF-8 codepoint / byte lookup
+    let mut i = 0
+    while i < text_len {
+        let b0 = ptr_r8(text_ptr, i)
+        let mut clen = 1
+        if (b0 & 224) == 192 && i + 1 < text_len { clen = 2 }
+        else if (b0 & 240) == 224 && i + 2 < text_len { clen = 3 }
+        else if (b0 & 248) == 240 && i + 3 < text_len { clen = 4 }
+
+        let id = tok_lookup(tok, text_ptr + i, clen)
+        if id >= 0 {
+            ptr_w64(out_tokens, nt * 8, id)
+            nt += 1
+        } else {
+            // Byte fallback: in SentencePiece, raw byte `b` is token `b + 3`
+            for k in 0..clen {
+                ptr_w64(out_tokens, nt * 8, ptr_r8(text_ptr, i + k) + 3)
+                nt += 1
+            }
+        }
+        i += clen
+    }
+
+    // Greedy highest-score BPE merge loop
+    let neg_inf = f64_from_i64(-1000000000)
+    while nt >= 2 {
+        let mut best_score = neg_inf
+        let mut best_id = -1
+        let mut best_idx = -1
+
+        for j in 0..(nt - 1) {
+            let t0 = ptr_r64(out_tokens, j * 8)
+            let t1 = ptr_r64(out_tokens, (j + 1) * 8)
+            let p0 = ptr_r64(ptrs, t0 * 8)  let l0 = ptr_r64(lens, t0 * 8)
+            let p1 = ptr_r64(ptrs, t1 * 8)  let l1 = ptr_r64(lens, t1 * 8)
+            if l0 + l1 < 2000 {
+                for a in 0..l0 { ptr_w8(scr, a, ptr_r8(p0, a)) }
+                for b in 0..l1 { ptr_w8(scr, l0 + b, ptr_r8(p1, b)) }
+                let mid = tok_lookup(tok, scr, l0 + l1)
+                if mid >= 0 {
+                    let sc = ptr_rf32(scrs, mid)
+                    if f64_gt(sc, best_score) == 1 {
+                        best_score = sc
+                        best_id = mid
+                        best_idx = j
+                    }
+                }
+            }
+        }
+        if best_idx < 0 { break }
+        ptr_w64(out_tokens, best_idx * 8, best_id)
+        let mut k = best_idx + 1
+        while k < nt - 1 {
+            ptr_w64(out_tokens, k * 8, ptr_r64(out_tokens, (k + 1) * 8))
+            k += 1
+        }
+        nt -= 1
+    }
+    return nt
+}

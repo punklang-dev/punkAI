@@ -1,0 +1,123 @@
+// ============================================================================
+// ai/quantize.pnk — 100% Pure `punk` Q8_0 Model Quantizer (0 C, 0 libc!)
+// Converts standard f32 Llama-2 `.bin` checkpoints into 3.55x smaller `PUNKQ8`
+// (`.pq8`) quantized checkpoints using native AVX2 `ml_quantize_q8`!
+//
+// Usage: ./quantize <in_f32.bin> <out_q8.pq8>
+// ============================================================================
+
+fn q8_row_bytes(n: i64) -> i64 { return (n / 32) * 36 }
+
+fn copy_f32_slice(dst: i64, src: i64, n_floats: i64) -> i64 {
+    for i in 0..n_floats {
+        ptr_w32(dst, i * 4, ptr_ru32(src, i * 4))
+    }
+    return n_floats * 4
+}
+
+fn quantize_matrix(dst: i64, src: i64, rows: i64, cols: i64) -> i64 {
+    let rb = q8_row_bytes(cols)
+    for r in 0..rows {
+        ml_quantize_q8(dst + r * rb, src + r * cols * 4, cols)
+    }
+    return rows * rb
+}
+
+fn main() -> i64 {
+    if argc() < 3 {
+        println("punkAI Q8_0 Quantizer (100% pure punk, 0 libc)")
+        println("Usage: quantize <in_f32.bin> <out_q8.pq8>")
+        return 1
+    }
+    let mut in_path = vec_new()
+    let mut out_path = vec_new()
+    argv_read(1, &mut in_path)
+    argv_read(2, &mut out_path)
+
+    let t0 = ml_time_us()
+    let in_sz = ml_file_size(&in_path)
+    let base = ml_mmap_file(&in_path)
+    if base == 0 || in_sz < 28 {
+        println("error: could not open input f32 model")
+        return 2
+    }
+
+    let dim        = ptr_r32(base, 0)
+    let hidden_dim = ptr_r32(base, 4)
+    let n_layers   = ptr_r32(base, 8)
+    let n_heads    = ptr_r32(base, 12)
+    let n_kv_heads = ptr_r32(base, 16)
+    let raw_vocab  = ptr_r32(base, 20)
+    let seq_len    = ptr_r32(base, 24)
+    let shared_w   = if raw_vocab > 0 { 1 } else { 0 }
+    let vocab_size = if raw_vocab < 0 { 0 - raw_vocab } else { raw_vocab }
+    let head_size  = dim / n_heads
+    let kv_dim     = (dim * n_kv_heads) / n_heads
+
+    if (dim % 32) != 0 || (hidden_dim % 32) != 0 {
+        println("error: dim={} and hidden_dim={} must be multiples of 32 for Q8_0", dim, hidden_dim)
+        return 3
+    }
+
+    // Locate all f32 tensors in input .bin
+    let mut p = base + 28
+    let f4 = 4
+    let p_emb   = p  p += vocab_size * dim * f4
+    let p_ratt  = p  p += n_layers * dim * f4
+    let p_wq    = p  p += n_layers * dim * dim * f4
+    let p_wk    = p  p += n_layers * dim * kv_dim * f4
+    let p_wv    = p  p += n_layers * dim * kv_dim * f4
+    let p_wo    = p  p += n_layers * dim * dim * f4
+    let p_rffn  = p  p += n_layers * dim * f4
+    let p_w1    = p  p += n_layers * dim * hidden_dim * f4
+    let p_w2    = p  p += n_layers * hidden_dim * dim * f4
+    let p_w3    = p  p += n_layers * dim * hidden_dim * f4
+    let p_rfin  = p  p += dim * f4
+    p += seq_len * head_size * f4
+    let p_wcls  = if shared_w == 1 { p_emb } else { p }
+
+    // Exact output size
+    let mut out_sz = 64
+    out_sz += (n_layers * dim * 2 + dim) * 4
+    out_sz += vocab_size * q8_row_bytes(dim)
+    out_sz += n_layers * dim * q8_row_bytes(dim) * 2
+    out_sz += n_layers * kv_dim * q8_row_bytes(dim) * 2
+    out_sz += n_layers * hidden_dim * q8_row_bytes(dim) * 2
+    out_sz += n_layers * dim * q8_row_bytes(hidden_dim)
+    if shared_w == 0 { out_sz += vocab_size * q8_row_bytes(dim) }
+
+    let out = ml_alloc(out_sz + 4096)
+    // 64-byte PUNKQ8 header
+    ptr_w32(out, 0,  944852560) // "PNQ8"
+    ptr_w32(out, 4,  1)         // version 1
+    ptr_w32(out, 8,  dim)
+    ptr_w32(out, 12, hidden_dim)
+    ptr_w32(out, 16, n_layers)
+    ptr_w32(out, 20, n_heads)
+    ptr_w32(out, 24, n_kv_heads)
+    ptr_w32(out, 28, vocab_size)
+    ptr_w32(out, 32, seq_len)
+    ptr_w32(out, 36, shared_w)
+
+    let mut o = 64
+    o += copy_f32_slice(out + o, p_ratt, n_layers * dim)
+    o += copy_f32_slice(out + o, p_rffn, n_layers * dim)
+    o += copy_f32_slice(out + o, p_rfin, dim)
+    o += quantize_matrix(out + o, p_emb, vocab_size, dim)
+    o += quantize_matrix(out + o, p_wq,  n_layers * dim, dim)
+    o += quantize_matrix(out + o, p_wk,  n_layers * kv_dim, dim)
+    o += quantize_matrix(out + o, p_wv,  n_layers * kv_dim, dim)
+    o += quantize_matrix(out + o, p_wo,  n_layers * dim, dim)
+    o += quantize_matrix(out + o, p_w1,  n_layers * hidden_dim, dim)
+    o += quantize_matrix(out + o, p_w2,  n_layers * dim, hidden_dim)
+    o += quantize_matrix(out + o, p_w3,  n_layers * hidden_dim, dim)
+    if shared_w == 0 {
+        o += quantize_matrix(out + o, p_wcls, vocab_size, dim)
+    }
+
+    let wn = ml_write_file(&out_path, out, o)
+    let dt_ms = (ml_time_us() - t0) / 1000
+    println("[punkAI quantize] {} B (f32) -> {} B (Q8_0, {}% smaller) in {} ms!",
+        in_sz, wn, ((in_sz - wn) * 100) / in_sz, dt_ms)
+    return 0
+}
